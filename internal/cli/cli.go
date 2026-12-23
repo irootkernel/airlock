@@ -2,45 +2,580 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"airlock/internal/config"
+	"airlock/internal/tide"
 )
 
-// Version is the semantic version reported by airlock version surfaces.
+// Version is the semantic version reported by airlock version surfaces (bare SemVer without leading 'v').
 const Version = "0.1.0"
 
-// Run executes an airlock CLI invocation against injected streams and returns a TIDE-CLI exit code (0, 1, or 2).
+// DaemonProbeResult describes a non-mutating read-only liveness check of the local UDS daemon.
+type DaemonProbeResult struct {
+	Running    bool
+	InstanceID string
+}
+
+// Options configures injectable dependencies for in-memory CLI unit testing (AQTEST-004).
+type Options struct {
+	Getenv      func(string) string
+	LookPath    func(string) (string, error)
+	ProbeDaemon func(socketPath string) DaemonProbeResult
+}
+
+func defaultOptions() Options {
+	return Options{
+		Getenv:      os.Getenv,
+		LookPath:    exec.LookPath,
+		ProbeDaemon: probeDaemonOverUDS,
+	}
+}
+
+type parsedFlags struct {
+	jsonOut       bool
+	contract      bool
+	dryRun        bool
+	all           bool
+	help          bool
+	versionFlag   bool
+	olderThan     string
+	olderThanSet  bool
+	targetFlagSet bool
+	positionals   []string
+}
+
+// Run executes an airlock CLI invocation against process defaults and returns a TIDE-CLI exit code (0, 1, or 2).
 func Run(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		_, _ = fmt.Fprintf(stdout, "airlock v%s — Mac-local Gul <-> Herdr UDS terminal bridge\n", Version)
+	return RunWithOptions(args, stdout, stderr, defaultOptions())
+}
+
+// RunWithOptions executes an airlock CLI invocation using injected environment and probe dependencies.
+func RunWithOptions(args []string, stdout, stderr io.Writer, opts Options) int {
+	if opts.Getenv == nil {
+		opts.Getenv = os.Getenv
+	}
+	if opts.LookPath == nil {
+		opts.LookPath = exec.LookPath
+	}
+	if opts.ProbeDaemon == nil {
+		opts.ProbeDaemon = probeDaemonOverUDS
+	}
+
+	wantJSONErr := rawArgsWantJSON(args)
+	pf, parseErr := parseArgs(args)
+	if parseErr != nil {
+		return writeUsageError(stdout, stderr, wantJSONErr, parseErr.Error())
+	}
+
+	if len(args) == 0 {
+		writeHelp(stdout, "")
 		return 0
 	}
 
-	switch args[0] {
-	case "version", "--version":
-		jsonOut := false
-		for _, flag := range args[1:] {
-			if flag == "--json" {
-				jsonOut = true
+	if pf.versionFlag {
+		if len(pf.positionals) > 0 {
+			return writeUsageError(stdout, stderr, pf.jsonOut, "unexpected arguments with --version")
+		}
+		return runVersion(pf, stdout, stderr)
+	}
+
+	if pf.help {
+		topic := ""
+		if len(pf.positionals) > 0 {
+			if pf.positionals[0] == "help" {
+				if len(pf.positionals) > 2 {
+					return writeUsageError(stdout, stderr, pf.jsonOut, "too many arguments to help")
+				}
+				if len(pf.positionals) == 2 {
+					topic = pf.positionals[1]
+				}
+			} else if len(pf.positionals) <= 2 {
+				topic = pf.positionals[0]
 			} else {
-				_, _ = fmt.Fprintf(stderr, "airlock: unsupported version flag %q in bootstrap skeleton\n", flag)
-				return 2
+				return writeUsageError(stdout, stderr, pf.jsonOut, "too many arguments with --help")
 			}
 		}
-		if jsonOut {
-			payload := map[string]string{
-				"name":    "airlock",
-				"version": Version,
-			}
-			enc := json.NewEncoder(stdout)
-			_ = enc.Encode(payload)
-			return 0
+		if topic != "" && !isKnownHelpTopic(topic) {
+			return writeUsageError(stdout, stderr, pf.jsonOut, fmt.Sprintf("unknown help topic %q", topic))
 		}
-		_, _ = fmt.Fprintf(stdout, "airlock v%s\n", Version)
+		writeHelp(stdout, topic)
 		return 0
+	}
+
+	if len(pf.positionals) == 0 {
+		return writeUsageError(stdout, stderr, pf.jsonOut, "missing subcommand")
+	}
+
+	subcmd := pf.positionals[0]
+	switch subcmd {
+	case "help":
+		if pf.contract || pf.dryRun || pf.all || pf.olderThanSet || pf.targetFlagSet {
+			return writeUsageError(stdout, stderr, pf.jsonOut, "unsupported flags for help")
+		}
+		if len(pf.positionals) > 2 {
+			return writeUsageError(stdout, stderr, pf.jsonOut, "usage: airlock help [command]")
+		}
+		topic := ""
+		if len(pf.positionals) == 2 {
+			topic = pf.positionals[1]
+			if !isKnownHelpTopic(topic) {
+				return writeUsageError(stdout, stderr, pf.jsonOut, fmt.Sprintf("unknown help topic %q", topic))
+			}
+		}
+		writeHelp(stdout, topic)
+		return 0
+	case "version":
+		if len(pf.positionals) > 1 {
+			return writeUsageError(stdout, stderr, pf.jsonOut, "unexpected arguments to 'airlock version'")
+		}
+		return runVersion(pf, stdout, stderr)
+	case "doctor":
+		return runDoctor(pf, stdout, stderr, opts)
+	case "config":
+		return runConfig(pf, stdout, stderr, opts)
 	default:
-		_, _ = fmt.Fprintf(stderr, "airlock: subcommand %q is scheduled for EPIC-001..003 implementation\n", args[0])
+		return writeUsageError(stdout, stderr, pf.jsonOut, fmt.Sprintf("unknown subcommand %q", subcmd))
+	}
+}
+
+func rawArgsWantJSON(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--json" {
+			return true
+		}
+	}
+	return false
+}
+
+func parseArgs(args []string) (parsedFlags, error) {
+	var pf parsedFlags
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if tok == "--" {
+			pf.positionals = append(pf.positionals, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			pf.positionals = append(pf.positionals, tok)
+			continue
+		}
+
+		switch {
+		case tok == "--json":
+			pf.jsonOut = true
+		case tok == "--contract":
+			pf.contract = true
+		case tok == "--dry-run":
+			pf.dryRun = true
+		case tok == "--all":
+			pf.all = true
+		case tok == "-h" || tok == "--help":
+			pf.help = true
+		case tok == "--version":
+			pf.versionFlag = true
+		case tok == "--older-than":
+			if i+1 >= len(args) {
+				return pf, errors.New("flag --older-than requires a <Nd> value")
+			}
+			if pf.olderThanSet {
+				return pf, errors.New("duplicate --older-than flag")
+			}
+			i++
+			pf.olderThan = args[i]
+			pf.olderThanSet = true
+		case strings.HasPrefix(tok, "--older-than="):
+			if pf.olderThanSet {
+				return pf, errors.New("duplicate --older-than flag")
+			}
+			pf.olderThan = strings.TrimPrefix(tok, "--older-than=")
+			pf.olderThanSet = true
+		case tok == "-C" || tok == "--target":
+			pf.targetFlagSet = true
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+			}
+		case strings.HasPrefix(tok, "--target=") || (strings.HasPrefix(tok, "-C") && len(tok) > 2):
+			pf.targetFlagSet = true
+		default:
+			return pf, fmt.Errorf("unknown flag %q", tok)
+		}
+	}
+	return pf, nil
+}
+
+func writeUsageError(stdout, stderr io.Writer, jsonOut bool, msg string) int {
+	if jsonOut {
+		_, _ = io.WriteString(stdout, tide.FormatError(Version, tide.ErrCodeInvalidUsage, msg, false))
 		return 2
 	}
+	_, _ = fmt.Fprintf(stderr, "airlock: %s\n", msg)
+	return 2
+}
+
+func isKnownHelpTopic(topic string) bool {
+	switch topic {
+	case "version", "doctor", "config", "daemon", "context", "clean", "help":
+		return true
+	default:
+		return false
+	}
+}
+
+func writeHelp(stdout io.Writer, topic string) {
+	switch topic {
+	case "version":
+		_, _ = fmt.Fprintf(stdout, "Usage: airlock version [--json | --contract --json]\n")
+	case "doctor":
+		_, _ = fmt.Fprintf(stdout, "Usage: airlock doctor [--json | --contract --json]\n")
+	case "config":
+		_, _ = fmt.Fprintf(stdout, "Usage: airlock config <show | init | reset> [--json]\n")
+	case "daemon":
+		_, _ = fmt.Fprintf(stdout, "Usage: airlock daemon <run | start | stop | restart | status> [--json]\n")
+	case "context":
+		_, _ = fmt.Fprintf(stdout, "Usage: airlock context [--json]\n")
+	case "clean":
+		_, _ = fmt.Fprintf(stdout, "Usage: airlock clean (--older-than <Nd> | --all) [--dry-run] [--json]\n")
+	default:
+		_, _ = fmt.Fprintf(stdout, `airlock v%s — Mac-local Gul <-> Herdr UDS terminal bridge
+
+Usage:
+  airlock version [--json | --contract --json]
+  airlock doctor [--json | --contract --json]
+  airlock config <show | init | reset> [--json]
+  airlock daemon <run | start | stop | restart | status> [--json]
+  airlock context [--json]
+  airlock clean (--older-than <Nd> | --all) [--dry-run] [--json]
+  airlock help [command]
+`, Version)
+	}
+}
+
+func runVersion(pf parsedFlags, stdout, stderr io.Writer) int {
+	if pf.dryRun || pf.all || pf.olderThanSet || pf.targetFlagSet {
+		return writeUsageError(stdout, stderr, pf.jsonOut, "unsupported flags for 'airlock version'")
+	}
+	if pf.contract && !pf.jsonOut {
+		return writeUsageError(stdout, stderr, false, "--contract requires --json")
+	}
+	if pf.contract {
+		// Strictly zero-access: emits build-embedded contract without reading env, disk, or network.
+		_, _ = io.WriteString(stdout, tide.FormatContract(Version))
+		return 0
+	}
+	if pf.jsonOut {
+		_, _ = fmt.Fprintf(stdout, `{"name":"airlock","version":%s}`+"\n", tide.QuoteJSON(Version))
+		return 0
+	}
+	_, _ = fmt.Fprintf(stdout, "airlock v%s\n", Version)
+	return 0
+}
+
+func runDoctor(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
+	if len(pf.positionals) > 1 {
+		return writeUsageError(stdout, stderr, pf.jsonOut, "unexpected arguments to 'airlock doctor'")
+	}
+	if pf.targetFlagSet {
+		return writeUsageError(stdout, stderr, pf.jsonOut, "'airlock doctor' does not accept -C or --target (target_kind is none)")
+	}
+	if pf.dryRun || pf.all || pf.olderThanSet {
+		return writeUsageError(stdout, stderr, pf.jsonOut, "unsupported flags for 'airlock doctor'")
+	}
+	if pf.contract && !pf.jsonOut {
+		return writeUsageError(stdout, stderr, false, "--contract requires --json")
+	}
+
+	rep := buildDoctorReport(opts)
+	exitCode := 0
+	if rep.Status == "blocked" {
+		exitCode = 1
+	}
+
+	if pf.jsonOut {
+		_, _ = io.WriteString(stdout, tide.FormatDoctor(Version, rep))
+		return exitCode
+	}
+
+	_, _ = fmt.Fprintf(stdout, "airlock v%s — %s (service: %s)\n", Version, rep.Status, rep.ServiceState)
+	for _, chk := range rep.Checks {
+		_, _ = fmt.Fprintf(stdout, "[%s] %s: %s\n", chk.Status, chk.ID, chk.Summary)
+	}
+	for _, rem := range rep.Remediation {
+		_, _ = fmt.Fprintf(stdout, "  fix: %s\n", rem)
+	}
+	return exitCode
+}
+
+func buildDoctorReport(opts Options) tide.DoctorReport {
+	var checks []tide.DoctorCheck
+	var remediation []string
+
+	paths, pathErr := config.ResolvePaths(opts.Getenv)
+	if pathErr != nil {
+		checks = append(checks,
+			tide.DoctorCheck{
+				ID:      "uds.socket_path_budget",
+				Status:  "fail",
+				Summary: pathErr.Error(),
+			},
+			tide.DoctorCheck{
+				ID:      "uds.state_root_permissions",
+				Status:  "fail",
+				Summary: "unable to validate state root due to invalid home path",
+			},
+			tide.DoctorCheck{
+				ID:      "herdr.cli_probe",
+				Status:  "pass",
+				Summary: "hc runtime optional when stopped",
+			},
+		)
+		remediation = append(remediation, "Set AIRLOCK_HOME to a canonical absolute path under 103 bytes for run/airlock.sock.")
+		return tide.DoctorReport{
+			Status:       "blocked",
+			ServiceState: "stopped",
+			Checks:       checks,
+			Remediation:  remediation,
+		}
+	}
+
+	// Check 1: Socket path budget (<= 103 bytes on macOS).
+	if err := config.ValidateSocketPathBudget(paths.SocketPath); err != nil {
+		checks = append(checks, tide.DoctorCheck{
+			ID:      "uds.socket_path_budget",
+			Status:  "fail",
+			Summary: fmt.Sprintf("resolved socket path is %d bytes (> %d-byte macOS sun_path limit)", len(paths.SocketPath), config.MaxSocketPathBytes),
+		})
+		remediation = append(remediation, "Configure a shorter AIRLOCK_HOME so <AIRLOCK_HOME>/run/airlock.sock is <= 103 bytes.")
+	} else {
+		checks = append(checks, tide.DoctorCheck{
+			ID:      "uds.socket_path_budget",
+			Status:  "pass",
+			Summary: fmt.Sprintf("resolved socket path is %d bytes (<= %d-byte macOS sun_path limit)", len(paths.SocketPath), config.MaxSocketPathBytes),
+		})
+	}
+
+	// Check 2: Read-only state root and file permission inspection (zero writes).
+	stateSafe := true
+	if err := config.InspectStateRootReadOnly(paths); err != nil {
+		stateSafe = false
+		checks = append(checks, tide.DoctorCheck{
+			ID:      "uds.state_root_permissions",
+			Status:  "fail",
+			Summary: err.Error(),
+		})
+		remediation = append(remediation, fmt.Sprintf("Restore 0700 directory and 0600 file permissions under %s without symlinks.", paths.Home))
+	} else {
+		summary := "state root absent or mode 0700 (read-only probe)"
+		if _, stErr := os.Lstat(paths.Home); stErr == nil {
+			summary = "state root verified mode 0700 with private runtime artifacts (read-only probe)"
+		}
+		checks = append(checks, tide.DoctorCheck{
+			ID:      "uds.state_root_permissions",
+			Status:  "pass",
+			Summary: summary,
+		})
+	}
+
+	// Determine service_state read-only without creating files or mutating mtimes.
+	serviceState := "stopped"
+	if stateSafe && len(paths.SocketPath) <= config.MaxSocketPathBytes {
+		if st, err := os.Lstat(paths.SocketPath); err == nil && st.Mode()&os.ModeSymlink == 0 && st.Mode()&os.ModeSocket != 0 && st.Mode().Perm()&0o077 == 0 {
+			if opts.ProbeDaemon(paths.SocketPath).Running {
+				serviceState = "running"
+			}
+		}
+	}
+
+	// Check 3: Non-starting herdr-core (hc) binary availability check.
+	// Absence never warns or fails when the daemon is stopped (tide1.doctor.stopped-service).
+	hcName := opts.Getenv("AIRLOCK_HC_BIN")
+	if hcName == "" {
+		hcName = "hc"
+	}
+	if resolvedHC, err := opts.LookPath(hcName); err == nil && resolvedHC != "" {
+		checks = append(checks, tide.DoctorCheck{
+			ID:      "herdr.cli_probe",
+			Status:  "pass",
+			Summary: "hc CLI located (non-starting probe)",
+		})
+	} else if serviceState == "running" {
+		checks = append(checks, tide.DoctorCheck{
+			ID:      "herdr.cli_probe",
+			Status:  "warn",
+			Summary: "daemon is running while hc CLI is not on PATH (pane endpoints will return 503 HERDR_UNAVAILABLE)",
+		})
+		remediation = append(remediation, "Install herdr-core ('hc') on PATH or set AIRLOCK_HC_BIN before restarting airlock.")
+	} else {
+		checks = append(checks, tide.DoctorCheck{
+			ID:      "herdr.cli_probe",
+			Status:  "pass",
+			Summary: "hc runtime optional when stopped (or compatible when present)",
+		})
+	}
+
+	overall := "ready"
+	for _, chk := range checks {
+		if chk.Status == "fail" {
+			overall = "blocked"
+			break
+		}
+		if chk.Status == "warn" {
+			overall = "degraded"
+		}
+	}
+
+	return tide.DoctorReport{
+		Status:       overall,
+		ServiceState: serviceState,
+		Checks:       checks,
+		Remediation:  remediation,
+	}
+}
+
+func runConfig(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
+	if pf.contract || pf.dryRun || pf.all || pf.olderThanSet || pf.targetFlagSet {
+		return writeUsageError(stdout, stderr, pf.jsonOut, "unsupported flags for 'airlock config'")
+	}
+	if len(pf.positionals) != 2 {
+		return writeUsageError(stdout, stderr, pf.jsonOut, "usage: airlock config <show | init | reset> [--json]")
+	}
+
+	action := pf.positionals[1]
+	if action != "show" && action != "init" && action != "reset" {
+		return writeUsageError(stdout, stderr, pf.jsonOut, fmt.Sprintf("unknown config subcommand %q (expected show, init, or reset)", action))
+	}
+
+	paths, err := config.ResolvePaths(opts.Getenv)
+	if err != nil {
+		return writeUsageError(stdout, stderr, pf.jsonOut, err.Error())
+	}
+
+	switch action {
+	case "show":
+		cfg, exists, loadErr := config.LoadEffective(paths)
+		if loadErr != nil {
+			if errors.Is(loadErr, config.ErrInvalidConfig) || errors.Is(loadErr, config.ErrUnsafeStatePath) {
+				return writeUsageError(stdout, stderr, pf.jsonOut, loadErr.Error())
+			}
+			return writeOperationalError(stdout, stderr, pf.jsonOut, "CONFIG_READ_FAILED", loadErr.Error())
+		}
+		if pf.jsonOut {
+			out, fmtErr := tide.FormatEnvelopeSuccess(map[string]any{
+				"path":   paths.ConfigFile,
+				"exists": exists,
+				"config": cfg,
+			}, "")
+			if fmtErr != nil {
+				return writeOperationalError(stdout, stderr, true, "INTERNAL_ERROR", fmtErr.Error())
+			}
+			_, _ = io.WriteString(stdout, out)
+			return 0
+		}
+		_, _ = io.WriteString(stdout, config.FormatYAML(cfg))
+		return 0
+
+	case "init":
+		if initErr := config.InitConfig(paths); initErr != nil {
+			if errors.Is(initErr, config.ErrConfigAlreadyExists) || errors.Is(initErr, config.ErrSocketPathTooLong) || errors.Is(initErr, config.ErrUnsafeStatePath) {
+				return writeUsageError(stdout, stderr, pf.jsonOut, initErr.Error())
+			}
+			return writeOperationalError(stdout, stderr, pf.jsonOut, "CONFIG_WRITE_FAILED", initErr.Error())
+		}
+		cfg := config.DefaultConfig()
+		if pf.jsonOut {
+			out, _ := tide.FormatEnvelopeSuccess(map[string]any{
+				"action": "init",
+				"path":   paths.ConfigFile,
+				"config": cfg,
+			}, "")
+			_, _ = io.WriteString(stdout, out)
+			return 0
+		}
+		_, _ = fmt.Fprintf(stdout, "initialized %s\n", paths.ConfigFile)
+		return 0
+
+	case "reset":
+		if resetErr := config.ResetConfig(paths); resetErr != nil {
+			if errors.Is(resetErr, config.ErrSocketPathTooLong) || errors.Is(resetErr, config.ErrUnsafeStatePath) {
+				return writeUsageError(stdout, stderr, pf.jsonOut, resetErr.Error())
+			}
+			return writeOperationalError(stdout, stderr, pf.jsonOut, "CONFIG_WRITE_FAILED", resetErr.Error())
+		}
+		cfg := config.DefaultConfig()
+		if pf.jsonOut {
+			out, _ := tide.FormatEnvelopeSuccess(map[string]any{
+				"action": "reset",
+				"path":   paths.ConfigFile,
+				"config": cfg,
+			}, "")
+			_, _ = io.WriteString(stdout, out)
+			return 0
+		}
+		_, _ = fmt.Fprintf(stdout, "reset %s to defaults\n", paths.ConfigFile)
+		return 0
+	}
+	return 2
+}
+
+func writeOperationalError(stdout, stderr io.Writer, jsonOut bool, code, msg string) int {
+	if jsonOut {
+		_, _ = io.WriteString(stdout, tide.FormatEnvelopeError(code, msg, false, ""))
+		return 1
+	}
+	_, _ = fmt.Fprintf(stderr, "airlock: %s\n", msg)
+	return 1
+}
+
+func probeDaemonOverUDS(socketPath string) DaemonProbeResult {
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", socketPath)
+		},
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   500 * time.Millisecond,
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://localhost/aquarium/v1/describe", nil)
+	if err != nil {
+		return DaemonProbeResult{}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return DaemonProbeResult{}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return DaemonProbeResult{}
+	}
+	var desc struct {
+		Schema     string `json:"schema"`
+		Tool       string `json:"tool"`
+		InstanceID string `json:"instance_id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&desc); err != nil {
+		return DaemonProbeResult{}
+	}
+	if desc.Schema == "aquarium.describe/v1" && desc.Tool == "airlock" {
+		return DaemonProbeResult{
+			Running:    true,
+			InstanceID: desc.InstanceID,
+		}
+	}
+	return DaemonProbeResult{}
 }

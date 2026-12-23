@@ -3,34 +3,255 @@ package cli_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"airlock/internal/cli"
+	"airlock/internal/tide"
 )
 
-func TestVersionSurface(t *testing.T) {
+func TestVersionAndContractSurfaces(t *testing.T) {
 	t.Parallel()
 
 	var out, errBuf bytes.Buffer
 	code := cli.Run([]string{"version"}, &out, &errBuf)
-	if code != 0 {
-		t.Fatalf("expected exit 0, got %d (stderr=%q)", code, errBuf.String())
-	}
-	if got, want := out.String(), "airlock v"+cli.Version+"\n"; got != want {
-		t.Fatalf("human version mismatch: got %q, want %q", got, want)
+	if code != 0 || out.String() != "airlock v"+cli.Version+"\n" || errBuf.Len() != 0 {
+		t.Fatalf("version human failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 
 	out.Reset()
 	errBuf.Reset()
-	code = cli.Run([]string{"version", "--json"}, &out, &errBuf)
-	if code != 0 {
-		t.Fatalf("expected exit 0 for --json, got %d", code)
+	code = cli.Run([]string{"--version"}, &out, &errBuf)
+	if code != 0 || out.String() != "airlock v"+cli.Version+"\n" {
+		t.Fatalf("--version failed: code=%d out=%q", code, out.String())
 	}
-	var parsed map[string]string
-	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
-		t.Fatalf("invalid json output: %v", err)
+
+	// Option-position independence: --json before or after version.
+	for _, argv := range [][]string{{"version", "--json"}, {"--json", "version"}} {
+		out.Reset()
+		errBuf.Reset()
+		code = cli.Run(argv, &out, &errBuf)
+		if code != 0 || errBuf.Len() != 0 {
+			t.Fatalf("%v failed: code=%d err=%q", argv, code, errBuf.String())
+		}
+		var parsed map[string]string
+		if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+			t.Fatalf("invalid json: %v", err)
+		}
+		if parsed["name"] != "airlock" || parsed["version"] != "0.1.0" {
+			t.Fatalf("expected bare SemVer 0.1.0, got %#v", parsed)
+		}
 	}
-	if parsed["name"] != "airlock" || parsed["version"] != cli.Version {
-		t.Fatalf("unexpected version payload: %#v", parsed)
+
+	// --contract without --json must exit 2 with empty stdout and stderr message.
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run([]string{"version", "--contract"}, &out, &errBuf)
+	if code != 2 || out.Len() != 0 || !strings.HasPrefix(errBuf.String(), "airlock: ") {
+		t.Fatalf("expected exit 2 on --contract without --json: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// Zero-access version --contract --json even with invalid AIRLOCK_HOME.
+	out.Reset()
+	errBuf.Reset()
+	code = cli.RunWithOptions([]string{"version", "--contract", "--json"}, &out, &errBuf, cli.Options{
+		Getenv: func(string) string { return "relative-unusable-home" },
+	})
+	if code != 0 || errBuf.Len() != 0 {
+		t.Fatalf("contract json must succeed under zero-access: code=%d err=%q", code, errBuf.String())
+	}
+	var contract struct {
+		Schema       string `json:"schema"`
+		PairedSkills []struct {
+			Name       string `json:"name"`
+			RelDir     string `json:"relative_source_dir"`
+			TreeDigest string `json:"tree_digest"`
+		} `json:"paired_skills"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &contract); err != nil {
+		t.Fatalf("invalid contract json: %v", err)
+	}
+	if contract.Schema != "tide.contract/v1" || len(contract.PairedSkills) != 1 || contract.PairedSkills[0].TreeDigest != tide.UseAirlockTreeDigest {
+		t.Fatalf("unexpected contract payload: %#v", contract)
+	}
+
+	// Unknown flag in JSON/contract mode must emit tide.error/v1 INVALID_USAGE on stdout and exit 2.
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run([]string{"version", "--contract", "--json", "--definitely-unknown-flag"}, &out, &errBuf)
+	if code != 2 || errBuf.Len() != 0 {
+		t.Fatalf("expected exit 2 with empty stderr, got code=%d stderr=%q", code, errBuf.String())
+	}
+	var tideErr struct {
+		Schema string `json:"schema"`
+		Error  struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &tideErr); err != nil || tideErr.Schema != "tide.error/v1" || tideErr.Error.Code != "INVALID_USAGE" {
+		t.Fatalf("expected tide.error/v1 INVALID_USAGE, got %q (err=%v)", out.String(), err)
+	}
+}
+
+func TestHelpSurfaces(t *testing.T) {
+	t.Parallel()
+
+	for _, argv := range [][]string{
+		{},
+		{"-h"},
+		{"--help"},
+		{"help"},
+		{"help", "version"},
+		{"doctor", "--help"},
+	} {
+		var out, errBuf bytes.Buffer
+		code := cli.Run(argv, &out, &errBuf)
+		if code != 0 || out.Len() == 0 || errBuf.Len() != 0 {
+			t.Fatalf("help %v failed: code=%d out=%q err=%q", argv, code, out.String(), errBuf.String())
+		}
+	}
+}
+
+func TestDoctorZeroWriteAndStoppedServiceInvariant(t *testing.T) {
+	t.Parallel()
+
+	tmpBase, err := os.MkdirTemp("/tmp", "al-doc-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpBase) })
+
+	absentHome := filepath.Join(tmpBase, "nonexistent")
+	opts := cli.Options{
+		Getenv: func(k string) string {
+			if k == "AIRLOCK_HOME" {
+				return absentHome
+			}
+			return ""
+		},
+		LookPath: func(string) (string, error) {
+			return "", errors.New("hc not installed")
+		},
+		ProbeDaemon: func(string) cli.DaemonProbeResult {
+			return cli.DaemonProbeResult{Running: false}
+		},
+	}
+
+	var out, errBuf bytes.Buffer
+	code := cli.RunWithOptions([]string{"doctor", "--contract", "--json"}, &out, &errBuf, opts)
+	if code != 0 || errBuf.Len() != 0 {
+		t.Fatalf("doctor --contract --json failed: code=%d err=%q out=%q", code, errBuf.String(), out.String())
+	}
+	if _, statErr := os.Lstat(absentHome); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("doctor must make zero filesystem writes in absent AIRLOCK_HOME")
+	}
+
+	var doc struct {
+		Schema       string `json:"schema"`
+		Status       string `json:"status"`
+		ServiceState string `json:"service_state"`
+		Target       struct {
+			Kind string `json:"kind"`
+			Root any    `json:"root"`
+		} `json:"target"`
+		Checks []struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		} `json:"checks"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("invalid tide.doctor/v1 json: %v", err)
+	}
+	if doc.Schema != "tide.doctor/v1" || doc.Status != "ready" || doc.ServiceState != "stopped" || doc.Target.Kind != "none" || doc.Target.Root != nil {
+		t.Fatalf("unexpected stopped doctor payload: %#v", doc)
+	}
+	for _, chk := range doc.Checks {
+		if chk.Status != "pass" {
+			t.Fatalf("stopped daemon / absent hc must pass all checks, got %#v", chk)
+		}
+	}
+
+	// Reject -C / --target with INVALID_USAGE (exit 2).
+	out.Reset()
+	errBuf.Reset()
+	code = cli.RunWithOptions([]string{"doctor", "-C", "/tmp", "--json"}, &out, &errBuf, opts)
+	if code != 2 || errBuf.Len() != 0 || !strings.Contains(out.String(), `"INVALID_USAGE"`) {
+		t.Fatalf("expected INVALID_USAGE on doctor -C: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// Overlong socket path (> 103 bytes) reports status: "blocked" and exits 1.
+	overlongOpts := opts
+	overlongOpts.Getenv = func(k string) string {
+		if k == "AIRLOCK_HOME" {
+			return "/" + strings.Repeat("x", 95)
+		}
+		return ""
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = cli.RunWithOptions([]string{"doctor", "--json"}, &out, &errBuf, overlongOpts)
+	if code != 1 || !strings.Contains(out.String(), `"status":"blocked"`) {
+		t.Fatalf("expected blocked exit 1 on overlong socket path: code=%d out=%q", code, out.String())
+	}
+}
+
+func TestConfigSubcommandLifecycle(t *testing.T) {
+	t.Parallel()
+
+	tmpBase, err := os.MkdirTemp("/tmp", "al-cli-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpBase) })
+
+	home := filepath.Join(tmpBase, "home")
+	opts := cli.Options{
+		Getenv: func(k string) string {
+			if k == "AIRLOCK_HOME" {
+				return home
+			}
+			return ""
+		},
+	}
+
+	var out, errBuf bytes.Buffer
+	// show is read-only
+	if code := cli.RunWithOptions([]string{"config", "show"}, &out, &errBuf, opts); code != 0 {
+		t.Fatalf("config show failed: code=%d err=%q", code, errBuf.String())
+	}
+	if _, statErr := os.Lstat(home); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("config show must not create AIRLOCK_HOME")
+	}
+
+	// init creates config.yaml; second init exits 2
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.RunWithOptions([]string{"config", "init"}, &out, &errBuf, opts); code != 0 {
+		t.Fatalf("config init failed: code=%d err=%q", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.RunWithOptions([]string{"config", "init"}, &out, &errBuf, opts); code != 2 {
+		t.Fatalf("duplicate config init must exit 2, got %d", code)
+	}
+
+	// reset succeeds
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.RunWithOptions([]string{"config", "reset", "--json"}, &out, &errBuf, opts); code != 0 {
+		t.Fatalf("config reset --json failed: code=%d err=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"schema":"airlock.envelope/v1"`) {
+		t.Fatalf("expected airlock.envelope/v1, got %q", out.String())
+	}
+
+	// unknown subcommand exits 2 on stderr
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.RunWithOptions([]string{"config", "--definitely-unknown-subcommand"}, &out, &errBuf, opts); code != 2 || out.Len() != 0 || errBuf.Len() == 0 {
+		t.Fatalf("expected exit 2 on unknown config flag: code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 }
