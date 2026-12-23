@@ -2,12 +2,10 @@ package uds
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,7 +15,7 @@ import (
 	"airlock/internal/tide"
 )
 
-// TakeoverController abstracts step-up HMAC lease management wired in TASK-008.
+// TakeoverController abstracts step-up HMAC lease management.
 type TakeoverController interface {
 	LookupState(paneID string, paneGeneration uint64) herdr.TakeoverState
 	HandleAcquire(ctx context.Context, pane herdr.PaneSummary, headers RequestHeaders, body []byte, remoteEnabled bool) (any, *APIError)
@@ -61,7 +59,7 @@ type Server struct {
 	stopOnce sync.Once
 }
 
-// NewServer constructs a Gul I1/I2/I3 server instance.
+// NewServer constructs a Gul I1/I2/I3 server instance and wires coalesced per-pane polling on WatchHub.
 func NewServer(opts ServerOptions) *Server {
 	toolVer := strings.TrimPrefix(opts.ToolVersion, "v")
 	if toolVer == "" {
@@ -87,7 +85,8 @@ func NewServer(opts ServerOptions) *Server {
 	if poll <= 0 {
 		poll = 250 * time.Millisecond
 	}
-	return &Server{
+
+	s := &Server{
 		toolVersion:       toolVer,
 		instanceID:        opts.InstanceID,
 		paths:             opts.Paths,
@@ -101,18 +100,29 @@ func NewServer(opts ServerOptions) *Server {
 		cfg:               opts.InitialConfig,
 		stopCh:            make(chan struct{}),
 	}
+
+	hub.ConfigurePoller(poll, func(ctx context.Context, paneID string) (herdr.PaneSummary, []string, error) {
+		curCfg := s.currentConfig()
+		maxLines := curCfg.ScrollbackLines
+		if maxLines <= 0 {
+			maxLines = config.DefaultScrollbackLines
+		}
+		return s.bridge.ReadPaneSnapshot(ctx, paneID, curCfg.WorkspaceRoots, maxLines, s.leaseLookup)
+	})
+	return s
 }
 
-// WatchHub returns the server's NDJSON event hub so takeover transitions can notify active watchers immediately.
+// WatchHub returns the server's NDJSON event hub so takeover transitions notify active watchers immediately.
 func (s *Server) WatchHub() *WatchHub {
 	return s.watchHub
 }
 
-// Close shuts down active pane.watch loops and takeover timers cleanly without touching herdr/hc sessions.
+// Close shuts down active pane.watch loops, coalesced pollers, and takeover timers cleanly without touching herdr/hc sessions.
 func (s *Server) Close() error {
 	s.stopOnce.Do(func() {
 		close(s.stopCh)
 	})
+	s.watchHub.Close()
 	if s.takeover != nil {
 		return s.takeover.Close()
 	}
@@ -168,184 +178,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Message:    fmt.Sprintf("unknown endpoint %q", path),
 			Retryable:  false,
 		}, hdr.RequestID)
-	}
-}
-
-func (s *Server) handleDescribe(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	cfg := s.currentConfig()
-	if hdr, apiErr := ParseAquariumHeaders(r, cfg.RemoteTerminalEnabled, true); apiErr != nil {
-		writeEnvelopeAPIError(w, apiErr, hdr.RequestID)
-		return
-	}
-
-	payload := map[string]any{
-		"schema":       "aquarium.describe/v1",
-		"tool":         "airlock",
-		"tool_version": "v" + s.toolVersion,
-		"instance_id":  s.instanceID,
-		"peer_check":   "uid",
-		"api": []map[string]any{
-			{
-				"base":     "/api/v1",
-				"contract": "json-schema-2020-12",
-				"digest":   s.apiDigest,
-				"envelope": "airlock.envelope/v1",
-			},
-		},
-		"manifest": "/aquarium/v1/operations",
-		"events": []map[string]any{
-			{
-				"mode":      "ndjson",
-				"scope":     "resource",
-				"operation": "pane.watch",
-			},
-		},
-		"required_headers": []string{},
-		"capabilities": []string{
-			"terminal-bridge",
-			"osc-7501",
-			"context-refs",
-		},
-		"content_origins": []string{},
-	}
-	raw, _ := tide.MarshalCompactJSON(payload)
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(append(raw, '\n'))
-	}
-}
-
-func (s *Server) handleOperations(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	cfg := s.currentConfig()
-	if hdr, apiErr := ParseAquariumHeaders(r, cfg.RemoteTerminalEnabled, true); apiErr != nil {
-		writeEnvelopeAPIError(w, apiErr, hdr.RequestID)
-		return
-	}
-
-	remote := cfg.RemoteTerminalEnabled
-	manifest := map[string]any{
-		"schema": "aquarium.operation-manifest/v1",
-		"tool":   "airlock",
-		"api":    "/api/v1",
-		"operations": []map[string]any{
-			{
-				"id":     "sessions.list",
-				"method": "GET",
-				"path":   "/sessions",
-				"class":  "read",
-				"remote": remote,
-				"actor":  "user",
-			},
-			{
-				"id":     "panes.list",
-				"method": "GET",
-				"path":   "/panes",
-				"class":  "read",
-				"remote": remote,
-				"actor":  "user",
-			},
-			{
-				"id":     "pane.status",
-				"method": "GET",
-				"path":   "/panes/{pane_id}",
-				"class":  "read",
-				"remote": remote,
-				"actor":  "user",
-			},
-			{
-				"id":       "pane.watch",
-				"method":   "GET",
-				"path":     "/panes/{pane_id}/watch",
-				"class":    "read",
-				"blocking": true,
-				"response": "stream",
-				"remote":   remote,
-				"actor":    "user",
-			},
-			{
-				"id":          "pane.takeover.acquire",
-				"method":      "POST",
-				"path":        "/panes/{pane_id}/takeover",
-				"class":       "action",
-				"remote":      remote,
-				"actor":       "user",
-				"idempotency": "key-optional",
-				"preconditions": []map[string]string{
-					{"in": "body", "name": "pane_generation"},
-					{"in": "body", "name": "stepup_token"},
-				},
-			},
-			{
-				"id":          "pane.takeover.release",
-				"method":      "DELETE",
-				"path":        "/panes/{pane_id}/takeover",
-				"class":       "action",
-				"remote":      remote,
-				"actor":       "user",
-				"idempotency": "natural",
-			},
-			{
-				"id":          "pane.input",
-				"method":      "POST",
-				"path":        "/panes/{pane_id}/input",
-				"class":       "action",
-				"remote":      remote,
-				"actor":       "user",
-				"idempotency": "none",
-				"preconditions": []map[string]string{
-					{"in": "body", "name": "lease_id"},
-					{"in": "body", "name": "stepup_token"},
-				},
-			},
-			{
-				"id":          "pane.resize",
-				"method":      "POST",
-				"path":        "/panes/{pane_id}/resize",
-				"class":       "action",
-				"remote":      remote,
-				"actor":       "user",
-				"idempotency": "natural",
-				"preconditions": []map[string]string{
-					{"in": "body", "name": "lease_id"},
-					{"in": "body", "name": "stepup_token"},
-				},
-			},
-			{
-				"id":          "service.reload",
-				"method":      "POST",
-				"path":        "/service/reload",
-				"class":       "admin_config",
-				"remote":      false,
-				"actor":       "user",
-				"idempotency": "natural",
-			},
-		},
-		"errors": []map[string]any{
-			{"code": "HERDR_UNAVAILABLE", "http_status": 503, "action_class": "unavailable", "retryable": false},
-			{"code": "PANE_NOT_FOUND", "http_status": 404, "action_class": "target_missing", "retryable": false},
-			{"code": "PANE_GENERATION_MISMATCH", "http_status": 409, "action_class": "refresh", "retryable": false},
-			{"code": "TAKEOVER_LOCKED", "http_status": 409, "action_class": "denied", "retryable": false},
-			{"code": "STEPUP_REQUIRED", "http_status": 403, "action_class": "denied", "retryable": false},
-			{"code": "STEPUP_EXPIRED", "http_status": 403, "action_class": "refresh", "retryable": false},
-			{"code": "REMOTE_TERMINAL_DISABLED", "http_status": 403, "action_class": "denied", "retryable": false},
-			{"code": "INVALID_REQUEST", "http_status": 400, "action_class": "fix_request", "retryable": false},
-		},
-	}
-
-	raw, _ := tide.MarshalCompactJSON(manifest)
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(append(raw, '\n'))
 	}
 }
 
@@ -468,190 +300,6 @@ func (s *Server) handlePaneSubroute(w http.ResponseWriter, r *http.Request, tail
 	}
 }
 
-func (s *Server) handlePaneWatch(w http.ResponseWriter, r *http.Request, paneID string, cfg config.Config, hdr RequestHeaders) {
-	if r.Method != http.MethodGet {
-		writeEnvelopeAPIError(w, invalidReq("pane.watch requires GET"), hdr.RequestID)
-		return
-	}
-	// Read-only invariant: discard/ignore any accidental GET body without reading input commands.
-	if r.Body != nil {
-		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 1024))
-	}
-
-	maxLines := cfg.ScrollbackLines
-	if maxLines <= 0 {
-		maxLines = config.DefaultScrollbackLines
-	}
-	tailLines := min(200, maxLines)
-	if rawTail := r.URL.Query().Get("tail_lines"); rawTail != "" {
-		n, err := strconv.Atoi(rawTail)
-		if err != nil || n <= 0 {
-			writeEnvelopeAPIError(w, invalidReq("tail_lines must be a positive integer"), hdr.RequestID)
-			return
-		}
-		if n > maxLines {
-			n = maxLines
-		}
-		tailLines = n
-	}
-
-	pane, initialLines, err := s.bridge.ReadPaneSnapshot(r.Context(), paneID, cfg.WorkspaceRoots, tailLines, s.leaseLookup)
-	if err != nil {
-		writeHerdrError(w, err, hdr.RequestID)
-		return
-	}
-
-	flusher, canFlush := w.(http.Flusher)
-	eventsCh, unsub := s.watchHub.Subscribe(paneID)
-	defer unsub()
-
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(http.StatusOK)
-
-	seq := uint64(1)
-	if err := writeNDJSONFrame(w, flusher, canFlush, map[string]any{
-		"type":            "snapshot",
-		"seq":             seq,
-		"pane_id":         pane.PaneID,
-		"pane_generation": pane.PaneGeneration,
-		"lines":           initialLines,
-		"osc7501":         pane.OSC7501,
-		"ts":              s.now().UTC().Format(time.RFC3339),
-	}); err != nil {
-		return
-	}
-
-	lastLines := initialLines
-	lastOSC := pane.OSC7501
-	lastTakeover := pane.Takeover
-	lastGen := pane.PaneGeneration
-
-	keepaliveTicker := time.NewTicker(s.keepaliveInterval)
-	defer keepaliveTicker.Stop()
-	pollTicker := time.NewTicker(s.pollInterval)
-	defer pollTicker.Stop()
-
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-s.stopCh:
-			return
-
-		case ev := <-eventsCh:
-			if ev.PaneGeneration != 0 && ev.PaneGeneration != lastGen {
-				lastGen = ev.PaneGeneration
-			}
-			switch ev.Type {
-			case "output":
-				seq++
-				if err := writeNDJSONFrame(w, flusher, canFlush, map[string]any{
-					"type":            "output",
-					"seq":             seq,
-					"pane_id":         paneID,
-					"pane_generation": lastGen,
-					"chunk":           ev.Chunk,
-					"ts":              s.now().UTC().Format(time.RFC3339),
-				}); err != nil {
-					return
-				}
-			case "status":
-				osc := lastOSC
-				if ev.OSC7501 != nil {
-					osc = *ev.OSC7501
-					lastOSC = osc
-				}
-				tk := lastTakeover
-				if ev.Takeover != nil {
-					tk = *ev.Takeover
-					lastTakeover = tk
-				}
-				seq++
-				if err := writeNDJSONFrame(w, flusher, canFlush, map[string]any{
-					"type":            "status",
-					"seq":             seq,
-					"pane_id":         paneID,
-					"pane_generation": lastGen,
-					"osc7501":         osc,
-					"takeover":        tk,
-					"ts":              s.now().UTC().Format(time.RFC3339),
-				}); err != nil {
-					return
-				}
-			}
-
-		case <-pollTicker.C:
-			curCfg := s.currentConfig()
-			curPane, curLines, pollErr := s.bridge.ReadPaneSnapshot(r.Context(), paneID, curCfg.WorkspaceRoots, tailLines, s.leaseLookup)
-			if pollErr != nil {
-				return
-			}
-			if curPane.PaneGeneration != lastGen {
-				lastGen = curPane.PaneGeneration
-				lastLines = curLines
-				lastOSC = curPane.OSC7501
-				lastTakeover = curPane.Takeover
-				seq++
-				if err := writeNDJSONFrame(w, flusher, canFlush, map[string]any{
-					"type":            "snapshot",
-					"seq":             seq,
-					"pane_id":         curPane.PaneID,
-					"pane_generation": curPane.PaneGeneration,
-					"lines":           curLines,
-					"osc7501":         curPane.OSC7501,
-					"ts":              s.now().UTC().Format(time.RFC3339),
-				}); err != nil {
-					return
-				}
-				continue
-			}
-
-			if delta, changed := computeLineDelta(lastLines, curLines); changed && delta != "" {
-				lastLines = curLines
-				seq++
-				if err := writeNDJSONFrame(w, flusher, canFlush, map[string]any{
-					"type":            "output",
-					"seq":             seq,
-					"pane_id":         curPane.PaneID,
-					"pane_generation": curPane.PaneGeneration,
-					"chunk":           delta,
-					"ts":              s.now().UTC().Format(time.RFC3339),
-				}); err != nil {
-					return
-				}
-			}
-
-			if !equalOSC(lastOSC, curPane.OSC7501) || !equalTakeover(lastTakeover, curPane.Takeover) {
-				lastOSC = curPane.OSC7501
-				lastTakeover = curPane.Takeover
-				seq++
-				if err := writeNDJSONFrame(w, flusher, canFlush, map[string]any{
-					"type":            "status",
-					"seq":             seq,
-					"pane_id":         curPane.PaneID,
-					"pane_generation": curPane.PaneGeneration,
-					"osc7501":         curPane.OSC7501,
-					"takeover":        curPane.Takeover,
-					"ts":              s.now().UTC().Format(time.RFC3339),
-				}); err != nil {
-					return
-				}
-			}
-
-		case <-keepaliveTicker.C:
-			seq++
-			if err := writeNDJSONFrame(w, flusher, canFlush, map[string]any{
-				"type": "keepalive",
-				"seq":  seq,
-				"ts":   s.now().UTC().Format(time.RFC3339),
-			}); err != nil {
-				return
-			}
-		}
-	}
-}
-
 func (s *Server) handlePaneTakeover(w http.ResponseWriter, r *http.Request, paneID string, cfg config.Config, hdr RequestHeaders) {
 	if s.takeover == nil {
 		writeEnvelopeAPIError(w, &APIError{
@@ -771,7 +419,6 @@ func (s *Server) handlePaneResize(w http.ResponseWriter, r *http.Request, paneID
 }
 
 func (s *Server) handleServiceReload(w http.ResponseWriter, r *http.Request) {
-	// service.reload is unconditionally local-only (remote: false even if remote_terminal_enabled is true).
 	curCfg := s.currentConfig()
 	hdr, apiErr := ParseAquariumHeaders(r, curCfg.RemoteTerminalEnabled, false)
 	if apiErr != nil {
@@ -868,77 +515,4 @@ func writeEnvelopeAPIError(w http.ResponseWriter, apiErr *APIError, requestID st
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(apiErr.HTTPStatus)
 	_, _ = io.WriteString(w, out)
-}
-
-func writeNDJSONFrame(w io.Writer, flusher http.Flusher, canFlush bool, frame any) error {
-	raw, err := json.Marshal(frame)
-	if err != nil {
-		return err
-	}
-	if _, err := w.Write(append(raw, '\n')); err != nil {
-		return err
-	}
-	if canFlush {
-		flusher.Flush()
-	}
-	return nil
-}
-
-func computeLineDelta(prev, cur []string) (string, bool) {
-	if len(prev) == len(cur) {
-		same := true
-		for i := range prev {
-			if prev[i] != cur[i] {
-				same = false
-				break
-			}
-		}
-		if same {
-			return "", false
-		}
-	}
-	if len(cur) == 0 {
-		return "", false
-	}
-	if len(prev) == 0 {
-		return strings.Join(cur, "\n") + "\n", true
-	}
-	// Find longest suffix of prev that is a prefix of cur.
-	maxOverlap := min(len(prev), len(cur))
-	for overlap := maxOverlap; overlap >= 1; overlap-- {
-		match := true
-		for i := 0; i < overlap; i++ {
-			if prev[len(prev)-overlap+i] != cur[i] {
-				match = false
-				break
-			}
-		}
-		if match {
-			appended := cur[overlap:]
-			if len(appended) == 0 {
-				return "", false
-			}
-			return strings.Join(appended, "\n") + "\n", true
-		}
-	}
-	return strings.Join(cur, "\n") + "\n", true
-}
-
-func equalOSC(a, b herdr.OSC7501Status) bool {
-	return a.State == b.State && a.Kind == b.Kind && a.App == b.App && a.ID == b.ID && a.Msg == b.Msg
-}
-
-func equalTakeover(a, b herdr.TakeoverState) bool {
-	if a.Locked != b.Locked {
-		return false
-	}
-	aID := ""
-	if a.LeaseID != nil {
-		aID = *a.LeaseID
-	}
-	bID := ""
-	if b.LeaseID != nil {
-		bID = *b.LeaseID
-	}
-	return aID == bID
 }

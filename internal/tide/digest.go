@@ -14,8 +14,7 @@ import (
 	"unicode/utf8"
 )
 
-// UseAirlockTreeDigest is the build-embedded tide-tree-sha256/v1 digest of skills/use-airlock.
-const UseAirlockTreeDigest = "tide-tree-sha256/v1:7d0c574059e5fa6c181fefa107b1a9da8d73287df3fe068494d8afb722c65b6c"
+//go:generate python3 ../../scripts/gen_skill_digest.py
 
 // ErrSkillTreeUnsafe indicates that a skill root or descendant failed closed under tide-tree-sha256/v1 safety rules.
 var ErrSkillTreeUnsafe = errors.New("skill tree unsafe")

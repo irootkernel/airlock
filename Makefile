@@ -29,7 +29,7 @@ export AIRLOCK_IGNORE_LOCAL_CONFIG := 1
 override PYTEST_ADDOPTS :=
 export PYTEST_ADDOPTS
 
-.PHONY: test test-prepare test-unit test-int test-e2e test-deploy build fmt
+.PHONY: test test-prepare test-unit test-int test-e2e test-deploy build gen fmt
 
 test:
 	@$(MAKE) --no-print-directory test-prepare
@@ -89,6 +89,9 @@ test-deploy:
 build:
 	mkdir -p bin
 	CGO_ENABLED=0 go build -trimpath -o bin/airlock ./cmd/airlock
+
+gen:
+	$(PYTHON) -I -B scripts/gen_skill_digest.py
 
 fmt:
 	gofmt -w cmd internal tests

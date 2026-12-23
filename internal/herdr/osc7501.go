@@ -4,8 +4,6 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
-
-	"airlock/internal/tide"
 )
 
 const osc7501Prefix = "\x1b]7501;"
@@ -113,7 +111,31 @@ func sanitizeOSCField(raw string) string {
 		}
 		i += size
 	}
-	return tide.TruncateUTF8(b.String(), 128)
+	return truncateUTF8(b.String(), 128)
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		end = i
+	}
+	if end == 0 && maxBytes < len(s) {
+		_, size := utf8.DecodeRuneInString(s)
+		if size <= maxBytes {
+			return s[:size]
+		}
+		return ""
+	}
+	return s[:end]
 }
 
 // NormalizeRawOSC7501 converts a RawStatus (from hc status JSON or an OSC 7501 escape sequence)
@@ -138,7 +160,6 @@ func NormalizeRawOSC7501(raw *RawStatus, now time.Time) OSC7501Status {
 			UpdatedAt: ts,
 		}
 	default:
-		// "clear" or unrecognized/empty state maps to "unknown" and clears transient prompts.
 		return OSC7501Status{
 			State:     "unknown",
 			App:       sanitizeOSCField(raw.App),

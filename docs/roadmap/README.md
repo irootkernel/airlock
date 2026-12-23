@@ -43,6 +43,7 @@ Epic status is independent of child task status. Completing every child task doe
 | Task | Title | Summary | Status | Depends On |
 | --- | --- | --- | --- | --- |
 | TASK-001 | Bootstrap repository environment, canonical 8-role `docs/` tree, and walking-skeleton `Makefile` | Establish root `AGENTS.md`, `TESTING.md` (`aquarium-test-contract/v2`), `.gaori/tester.yaml`, `.mulgae/config.yaml` (`security` required), `config.template.yaml`, `docs/` 8-role structure (including UDS daemon runbook), directory `AGENTS.md` guides, and read-only `make test-prepare`. | Completed | — |
+| TASK-011 | Refactor Clean Architecture layer boundaries, coalesce `pane.watch` polling fan-out, and split UDS handlers | Decouple `internal/herdr` from `daemon`/`tide`, unify UDS read-only client transport in `internal/daemon`, coalesce `WatchHub` polling to 1 upstream poller per watched pane, split `internal/uds` into `manifest.go`/`stream.go`/`server.go`, and add `make gen` (`//go:generate`) skill digest automation. | Completed | TASK-010 |
 
 ## EPIC-001: Establish TIDE-CLI/TIDE-1 Surface, ~/.root-kernel/airlock Home, Daemon Lifecycle, and Ginkgo/pytest Harness
 

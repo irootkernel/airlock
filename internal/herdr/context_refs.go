@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"airlock/internal/daemon"
+	"airlock/internal/config"
 )
 
 const (
@@ -105,7 +105,7 @@ func (r *CachedExecGitRefResolver) ResolveGitRefs(ctx context.Context, cwd strin
 		"--git-common-dir",
 		"--show-toplevel",
 	)
-	env := daemon.StripAquariumContextEnv(r.Environ())
+	env := config.StripAquariumContextEnv(r.Environ())
 	env = append(env, "GIT_TERMINAL_PROMPT=0")
 	cmd.Env = env
 	var stdout bytes.Buffer

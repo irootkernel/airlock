@@ -51,18 +51,6 @@ type StatusReport struct {
 // HandlerBuilder constructs the HTTP handler served over <AIRLOCK_HOME>/run/airlock.sock.
 type HandlerBuilder func(paths config.Paths, instanceID string, stepupKey []byte, cfg config.Config) (http.Handler, io.Closer, error)
 
-// StripAquariumContextEnv returns a copy of env with any AQUARIUM_CONTEXT entry removed (Gul D13).
-func StripAquariumContextEnv(env []string) []string {
-	out := make([]string, 0, len(env))
-	for _, entry := range env {
-		if entry == "AQUARIUM_CONTEXT" || strings.HasPrefix(entry, "AQUARIUM_CONTEXT=") {
-			continue
-		}
-		out = append(out, entry)
-	}
-	return out
-}
-
 // EnsureInstanceID loads or atomically creates <AIRLOCK_HOME>/instance_id (0600, stable UUIDv4).
 func EnsureInstanceID(paths config.Paths) (string, error) {
 	if err := config.EnsurePrivateDir(paths.Home); err != nil {
@@ -224,39 +212,13 @@ func Status(paths config.Paths) (StatusReport, error) {
 
 // ProbeDescribeUDS checks GET http://localhost/aquarium/v1/describe over socketPath when it exists as a safe UDS.
 func ProbeDescribeUDS(socketPath string, timeout time.Duration) (bool, string) {
-	st, err := os.Lstat(socketPath)
-	if err != nil || st.Mode()&os.ModeSymlink != 0 || st.Mode()&os.ModeSocket == 0 || st.Mode().Perm()&0o077 != 0 {
-		return false, ""
-	}
-	transport := &http.Transport{
-		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", socketPath)
-		},
-	}
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   timeout,
-	}
-	req, err := http.NewRequest(http.MethodGet, "http://localhost/aquarium/v1/describe", nil)
-	if err != nil {
-		return false, ""
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return false, ""
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return false, ""
-	}
 	var desc struct {
 		Schema     string `json:"schema"`
 		Tool       string `json:"tool"`
 		InstanceID string `json:"instance_id"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&desc); err != nil {
+	status, err := GetUDSJSON(context.Background(), socketPath, "/aquarium/v1/describe", timeout, 16*1024, &desc)
+	if err != nil || status != http.StatusOK {
 		return false, ""
 	}
 	if desc.Schema == "aquarium.describe/v1" && desc.Tool == "airlock" {
@@ -545,7 +507,7 @@ func StartBackground(paths config.Paths, selfExecutable string, baseEnv []string
 	if len(baseEnv) == 0 {
 		baseEnv = os.Environ()
 	}
-	cleanEnv := StripAquariumContextEnv(baseEnv)
+	cleanEnv := config.StripAquariumContextEnv(baseEnv)
 	hasHomeOverride := false
 	for _, kv := range cleanEnv {
 		if strings.HasPrefix(kv, "AIRLOCK_HOME=") {

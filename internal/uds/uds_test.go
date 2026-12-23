@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,13 +67,17 @@ func (r *syncStreamRecorder) BodyString() string {
 }
 
 type memHerdrClient struct {
+	mu        sync.Mutex
 	running   bool
 	core      herdr.CoreInfo
 	terminals []herdr.RawTerminal
 	lines     map[string][]string
+	readCalls atomic.Int64
 }
 
 func (m *memHerdrClient) ServerStatus(context.Context) (herdr.CoreInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if !m.running {
 		return herdr.CoreInfo{}, herdr.ErrUnavailable
 	}
@@ -80,13 +85,19 @@ func (m *memHerdrClient) ServerStatus(context.Context) (herdr.CoreInfo, error) {
 }
 
 func (m *memHerdrClient) ListTerminals(context.Context) ([]herdr.RawTerminal, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if !m.running {
 		return nil, herdr.ErrUnavailable
 	}
-	return m.terminals, nil
+	out := make([]herdr.RawTerminal, len(m.terminals))
+	copy(out, m.terminals)
+	return out, nil
 }
 
 func (m *memHerdrClient) GetTerminal(_ context.Context, addr string) (herdr.RawTerminal, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if !m.running {
 		return herdr.RawTerminal{}, herdr.ErrUnavailable
 	}
@@ -99,14 +110,24 @@ func (m *memHerdrClient) GetTerminal(_ context.Context, addr string) (herdr.RawT
 }
 
 func (m *memHerdrClient) ReadScrollback(_ context.Context, addr string, maxLines int) ([]string, error) {
-	out, ok := m.lines[addr]
+	m.readCalls.Add(1)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	src, ok := m.lines[addr]
 	if !ok {
 		return nil, herdr.ErrPaneNotFound
 	}
+	out := append([]string(nil), src...)
 	if len(out) > maxLines {
 		out = out[len(out)-maxLines:]
 	}
 	return out, nil
+}
+
+func (m *memHerdrClient) AppendLine(addr, line string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lines[addr] = append(m.lines[addr], line)
 }
 
 func (m *memHerdrClient) SendInput(context.Context, string, []byte) error        { return nil }
@@ -304,5 +325,84 @@ var _ = Describe("Gul Rev 1.7.0 I1/I2/I3 UDS protocol handlers (in-memory)", fun
 		Expect(frame2.Type).To(Equal("output"))
 		Expect(frame2.Seq).To(Equal(uint64(2)))
 		Expect(frame2.Chunk).To(Equal("delta-line\n"))
+	})
+
+	It("coalesces upstream pane polling across N concurrent pane.watch subscribers and stops polling when the last watcher disconnects", func() {
+		fixedNow := time.Date(2026, 12, 23, 2, 0, 0, 0, time.UTC)
+		hcClient := &memHerdrClient{
+			running: true,
+			core:    herdr.CoreInfo{ID: "core_default", PID: 987, Version: "0.1.22"},
+			terminals: []herdr.RawTerminal{
+				{
+					Address:          "t3",
+					Name:             "worker-1",
+					State:            "live",
+					CreatedMs:        1798000000000,
+					ProgramStartedMs: 1798000000500,
+					Cwd:              "/Users/example/src/project",
+					Labels:           map[string]string{"subagent_pane": "1"},
+				},
+			},
+			lines: map[string][]string{
+				"t3": {"boot-line"},
+			},
+		}
+		bridge := herdr.NewBridge(hcClient, emptyGitResolver{}, func(p string) (string, error) { return p, nil }, func() time.Time { return fixedNow })
+
+		srv := uds.NewServer(uds.ServerOptions{
+			ToolVersion:       "0.1.0",
+			InstanceID:        "550e8400-e29b-41d4-a716-446655440000",
+			InitialConfig:     config.DefaultConfig(),
+			Bridge:            bridge,
+			Now:               func() time.Time { return fixedNow },
+			KeepaliveInterval: 10 * time.Hour,
+			PollInterval:      25 * time.Millisecond,
+		})
+		defer func() { _ = srv.Close() }()
+
+		const watchers = 5
+		ctxs := make([]context.Context, watchers)
+		cancels := make([]context.CancelFunc, watchers)
+		recs := make([]*syncStreamRecorder, watchers)
+		var wg sync.WaitGroup
+
+		for i := range watchers {
+			ctxs[i], cancels[i] = context.WithCancel(context.Background())
+			recs[i] = newSyncStreamRecorder()
+			req := httptest.NewRequest(http.MethodGet, "http://localhost/api/v1/panes/t3/watch", nil).WithContext(ctxs[i])
+			wg.Add(1)
+			go func(idx int, r *http.Request) {
+				defer wg.Done()
+				srv.ServeHTTP(recs[idx], r)
+			}(i, req)
+		}
+
+		// Wait for all 5 watchers to receive their initial snapshot frame.
+		for i := range watchers {
+			idx := i
+			Eventually(func() int {
+				return strings.Count(recs[idx].BodyString(), "\n")
+			}).Should(BeNumerically(">=", 1))
+		}
+
+		// Append 1 new line upstream; the single shared poller must fan it out to all 5 watchers.
+		hcClient.AppendLine("t3", "shared-fanout-line")
+		for i := range watchers {
+			idx := i
+			Eventually(func() string {
+				return recs[idx].BodyString()
+			}).Should(ContainSubstring("shared-fanout-line"))
+		}
+
+		// Disconnect all 5 watchers and verify the shared background poller stops cleanly.
+		for i := range watchers {
+			cancels[i]()
+		}
+		wg.Wait()
+
+		callsAfterStop := hcClient.readCalls.Load()
+		Consistently(func() int64 {
+			return hcClient.readCalls.Load()
+		}, 80*time.Millisecond, 20*time.Millisecond).Should(Equal(callsAfterStop))
 	})
 })

@@ -2,17 +2,15 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
-	"net/http"
 	"os"
 	"strings"
 	"time"
 
 	"airlock/internal/config"
+	"airlock/internal/daemon"
 	"airlock/internal/herdr"
 	"airlock/internal/tide"
 )
@@ -122,27 +120,6 @@ func runContext(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
 }
 
 func fetchPanesFromRunningDaemon(socketPath string) ([]herdr.PaneSummary, bool, bool) {
-	transport := &http.Transport{
-		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", socketPath)
-		},
-	}
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   1 * time.Second,
-	}
-	req, err := http.NewRequest(http.MethodGet, "http://localhost/api/v1/panes", nil)
-	if err != nil {
-		return nil, false, false
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, false, false
-	}
-	defer func() { _ = resp.Body.Close() }()
-
 	var env struct {
 		Schema string `json:"schema"`
 		OK     bool   `json:"ok"`
@@ -153,16 +130,14 @@ func fetchPanesFromRunningDaemon(socketPath string) ([]herdr.PaneSummary, bool, 
 			Code string `json:"code"`
 		} `json:"error"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&env); err != nil {
-		return nil, false, false
-	}
-	if env.Schema != "airlock.envelope/v1" {
+	status, err := daemon.GetUDSJSON(context.Background(), socketPath, "/api/v1/panes", 1*time.Second, 512*1024, &env)
+	if err != nil || env.Schema != "airlock.envelope/v1" {
 		return nil, false, false
 	}
 	if env.OK {
 		return env.Data.Panes, true, true
 	}
-	if resp.StatusCode == http.StatusServiceUnavailable && env.Error.Code == "HERDR_UNAVAILABLE" {
+	if status == 503 && env.Error.Code == "HERDR_UNAVAILABLE" {
 		return []herdr.PaneSummary{}, false, true
 	}
 	return nil, false, false

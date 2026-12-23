@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"airlock/internal/daemon"
+	"airlock/internal/config"
 )
 
 var (
@@ -155,7 +155,7 @@ func (c *ExecClient) runHC(ctx context.Context, args ...string) ([]byte, error) 
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, bin, args...)
-	cmd.Env = daemon.StripAquariumContextEnv(c.Environ())
+	cmd.Env = config.StripAquariumContextEnv(c.Environ())
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
