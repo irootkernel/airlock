@@ -15,6 +15,7 @@ import (
 	"airlock/internal/daemon"
 	"airlock/internal/herdr"
 	"airlock/internal/tide"
+	"airlock/internal/uds"
 )
 
 // Version is the semantic version reported by airlock version surfaces (bare SemVer without leading 'v').
@@ -92,6 +93,9 @@ func RunWithOptions(args []string, stdout, stderr io.Writer, opts Options) int {
 	}
 	if opts.DaemonContext == nil {
 		opts.DaemonContext = context.Background()
+	}
+	if opts.BuildUDS == nil {
+		opts.BuildUDS = uds.NewDaemonHandlerBuilder(Version, opts.Getenv, opts.Environ, nil, opts.HerdrBridge)
 	}
 
 	wantJSONErr := rawArgsWantJSON(args)

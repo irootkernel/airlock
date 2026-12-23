@@ -31,7 +31,7 @@ Epic status is independent of child task status. Completing every child task doe
 | EPIC-000 | Independent tasks | In Progress |
 | EPIC-001 | Establish TIDE-CLI/TIDE-1 surface, ~/.root-kernel/airlock home, daemon lifecycle, and Ginkgo/pytest harness | Completed |
 | EPIC-002 | Implement herdr-core (hc) / herdr session bridge, workspace pane scoping, OSC 7501, and I5 context_refs relay | Completed |
-| EPIC-003 | Implement Gul I1/I3 UDS endpoints, read-only pane.watch, and daemon-side stepup.key HMAC takeover security | In Progress |
+| EPIC-003 | Implement Gul I1/I3 UDS endpoints, read-only pane.watch, and daemon-side stepup.key HMAC takeover security | Completed |
 | EPIC-004 | Finalize paired use-airlock skill, UDS/fake-hc qualification, and v0.1.0 release readiness | Planned |
 
 ## EPIC-000: Independent Tasks
@@ -81,7 +81,7 @@ Implement `internal/herdr` to discover active `herdr-core` (`hc`) and `herdr` pa
 
 ## EPIC-003: Implement Gul I1/I3 UDS Endpoints, Read-Only pane.watch, and Daemon-Side stepup.key HMAC Takeover Security
 
-**Status:** `In Progress`
+**Status:** `Completed`
 
 **Target Release:** `v0.1.0`
 
@@ -94,7 +94,7 @@ Deliver the `0600` UDS server (`internal/uds`, `LOCAL_PEERCRED` same-UID guard, 
 | Task | Title | Summary | Status | Depends On |
 | --- | --- | --- | --- | --- |
 | TASK-007 | Implement `0600` UDS listener, `LOCAL_PEERCRED` UID verification, and Gul `I1`/`I2`/`I3` endpoints | Serve `/aquarium/v1/describe` (`AQCB` digest), `/aquarium/v1/operations` (closed `class` & `action_class`), `sessions.list`, `panes.list`, `pane.status`, and bounded read-only `pane.watch` NDJSON streams. | Completed | TASK-005; TASK-006 |
-| TASK-008 | Implement `stepup.key` HMAC takeover verification, single-writer lease, and expiry revocation | Enforce `pane_id` + `pane_generation` + `<= 300s` HMAC validation on `pane.takeover.acquire` / `pane.input` / `pane.resize`, single-writer preemption rules, `remote_terminal_enabled: false` default, and `byte_count`-only `0600` audit logging while preserving `herdr` panes on revocation. | Planned | TASK-007 |
+| TASK-008 | Implement `stepup.key` HMAC takeover verification, single-writer lease, and expiry revocation | Enforce `pane_id` + `pane_generation` + `<= 300s` HMAC validation on `pane.takeover.acquire` / `pane.input` / `pane.resize`, single-writer preemption rules, `remote_terminal_enabled: false` default, and `byte_count`-only `0600` audit logging while preserving `herdr` panes on revocation. | Completed | TASK-007 |
 
 ## EPIC-004: Finalize Paired use-airlock Skill, UDS/Fake-hc Qualification, and v0.1.0 Release Readiness
 
