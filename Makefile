@@ -73,11 +73,22 @@ test-e2e:
 	fi
 
 test-deploy:
-	@echo "not applicable: airlock v0.1.0 bootstrap has no system-installed tide check or live herdr/Gul cross-binary deploy suites enrolled yet (see TESTING.md)"
+	@set -e; \
+	if [ -n "$$AIRLOCK_TEST_INSTALLED_BINARY" ]; then \
+		AIRLOCK_BIN="$$AIRLOCK_TEST_INSTALLED_BINARY"; \
+	else \
+		mkdir -p bin; \
+		CGO_ENABLED=0 go build -trimpath -o bin/airlock ./cmd/airlock; \
+		AIRLOCK_BIN="./bin/airlock"; \
+	fi; \
+	if command -v tide >/dev/null 2>&1; then \
+		TMPDIR=/tmp tide check "$$AIRLOCK_BIN" --cli --source-root "$$(pwd -P)"; \
+	fi; \
+	$(PYTHON) -I -B scripts/verify_deploy_gate.py --binary "$$AIRLOCK_BIN" --source-root "$$(pwd -P)"
 
 build:
 	mkdir -p bin
-	go build -trimpath -o bin/airlock ./cmd/airlock
+	CGO_ENABLED=0 go build -trimpath -o bin/airlock ./cmd/airlock
 
 fmt:
 	gofmt -w cmd internal tests

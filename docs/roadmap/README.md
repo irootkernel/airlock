@@ -32,7 +32,7 @@ Epic status is independent of child task status. Completing every child task doe
 | EPIC-001 | Establish TIDE-CLI/TIDE-1 surface, ~/.root-kernel/airlock home, daemon lifecycle, and Ginkgo/pytest harness | Completed |
 | EPIC-002 | Implement herdr-core (hc) / herdr session bridge, workspace pane scoping, OSC 7501, and I5 context_refs relay | Completed |
 | EPIC-003 | Implement Gul I1/I3 UDS endpoints, read-only pane.watch, and daemon-side stepup.key HMAC takeover security | Completed |
-| EPIC-004 | Finalize paired use-airlock skill, UDS/fake-hc qualification, and v0.1.0 release readiness | Planned |
+| EPIC-004 | Finalize paired use-airlock skill, UDS/fake-hc qualification, and v0.1.0 release readiness | In Progress |
 
 ## EPIC-000: Independent Tasks
 
@@ -98,7 +98,7 @@ Deliver the `0600` UDS server (`internal/uds`, `LOCAL_PEERCRED` same-UID guard, 
 
 ## EPIC-004: Finalize Paired use-airlock Skill, UDS/Fake-hc Qualification, and v0.1.0 Release Readiness
 
-**Status:** `Planned`
+**Status:** `In Progress`
 
 **Target Release:** `v0.1.0`
 
@@ -110,5 +110,5 @@ Reconcile `skills/use-airlock/` against shipped CLI/daemon envelopes, enroll sys
 
 | Task | Title | Summary | Status | Depends On |
 | --- | --- | --- | --- | --- |
-| TASK-009 | Finalize `skills/use-airlock`, embedded `tide-tree-sha256/v1` parity, and `make test-deploy` `tide check` gates | Sync `SKILL.md` (`< 10,000` B) and `references/*.md`, enroll `TMPDIR=/tmp tide check ./bin/airlock --cli --source-root .` and multi-client UDS takeover race/revocation stress checks in `make test-deploy`. | Planned | TASK-008 |
+| TASK-009 | Finalize `skills/use-airlock`, embedded `tide-tree-sha256/v1` parity, and `make test-deploy` `tide check` gates | Sync `SKILL.md` (`< 10,000` B) and `references/*.md`, enroll `TMPDIR=/tmp tide check ./bin/airlock --cli --source-root .` and multi-client UDS takeover race/revocation stress checks in `make test-deploy`. | Completed | TASK-008 |
 | TASK-010 | Reconcile `CHANGELOG.md`, bilingual READMEs, and `darwin/arm64` static `v0.1.0` release gates | Pass `make test` and `make test-deploy` on `AIRLOCK_TEST_INSTALLED_BINARY` static builds and prepare `v0.1.0` candidate handoff. | Planned | TASK-009 |
