@@ -30,7 +30,7 @@ Epic status is independent of child task status. Completing every child task doe
 | --- | --- | --- |
 | EPIC-000 | Independent tasks | In Progress |
 | EPIC-001 | Establish TIDE-CLI/TIDE-1 surface, ~/.root-kernel/airlock home, daemon lifecycle, and Ginkgo/pytest harness | Completed |
-| EPIC-002 | Implement herdr-core (hc) / herdr session bridge, workspace pane scoping, OSC 7501, and I5 context_refs relay | Planned |
+| EPIC-002 | Implement herdr-core (hc) / herdr session bridge, workspace pane scoping, OSC 7501, and I5 context_refs relay | Completed |
 | EPIC-003 | Implement Gul I1/I3 UDS endpoints, read-only pane.watch, and daemon-side stepup.key HMAC takeover security | Planned |
 | EPIC-004 | Finalize paired use-airlock skill, UDS/fake-hc qualification, and v0.1.0 release readiness | Planned |
 
@@ -64,7 +64,7 @@ Build the Go `1.27.5` CLI and daemon supervision foundation (`cmd/airlock`, `int
 
 ## EPIC-002: Implement herdr-core (hc) / herdr Session Bridge, Workspace Pane Scoping, OSC 7501, and I5 context_refs Relay
 
-**Status:** `Planned`
+**Status:** `Completed`
 
 **Target Release:** `v0.1.0`
 
@@ -76,8 +76,8 @@ Implement `internal/herdr` to discover active `herdr-core` (`hc`) and `herdr` pa
 
 | Task | Title | Summary | Status | Depends On |
 | --- | --- | --- | --- | --- |
-| TASK-005 | Build non-starting `herdr-core` (`hc`) session/pane discovery adapter and `pane_generation` tracker | Query local `hc` sessions non-invasively, derive deterministic `pane_generation` fencing against ID/program reuse, and enforce registered-workspace / `subagent_pane` allowlisting. | Planned | TASK-004 |
-| TASK-006 | Implement `OSC 7501` status state machine and `I5` `context_refs` metadata projection | Parse `OSC 7501` transitions and `aq:*` correlation refs (verified against `Gul §7.3` vectors) strictly as untrusted observation metadata and expose `airlock context [--json]`. | Planned | TASK-005 |
+| TASK-005 | Build non-starting `herdr-core` (`hc`) session/pane discovery adapter and `pane_generation` tracker | Query local `hc` sessions non-invasively, derive deterministic `pane_generation` fencing against ID/program reuse, and enforce registered-workspace / `subagent_pane` allowlisting. | Completed | TASK-004 |
+| TASK-006 | Implement `OSC 7501` status state machine and `I5` `context_refs` metadata projection | Parse `OSC 7501` transitions and `aq:*` correlation refs (verified against `Gul §7.3` vectors) strictly as untrusted observation metadata and expose `airlock context [--json]`. | Completed | TASK-005 |
 
 ## EPIC-003: Implement Gul I1/I3 UDS Endpoints, Read-Only pane.watch, and Daemon-Side stepup.key HMAC Takeover Security
 

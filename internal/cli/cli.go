@@ -13,6 +13,7 @@ import (
 
 	"airlock/internal/config"
 	"airlock/internal/daemon"
+	"airlock/internal/herdr"
 	"airlock/internal/tide"
 )
 
@@ -32,6 +33,7 @@ type Options struct {
 	LookPath      func(string) (string, error)
 	ProbeDaemon   func(socketPath string) DaemonProbeResult
 	BuildUDS      daemon.HandlerBuilder
+	HerdrBridge   *herdr.Bridge
 	Now           func() time.Time
 	DaemonContext context.Context
 }
@@ -166,6 +168,8 @@ func RunWithOptions(args []string, stdout, stderr io.Writer, opts Options) int {
 		return runConfig(pf, stdout, stderr, opts)
 	case "daemon":
 		return runDaemon(pf, stdout, stderr, opts)
+	case "context":
+		return runContext(pf, stdout, stderr, opts)
 	case "clean":
 		return runClean(pf, stdout, stderr, opts)
 	default:
