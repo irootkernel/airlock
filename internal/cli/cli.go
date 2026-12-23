@@ -3,18 +3,16 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"strings"
 	"time"
 
 	"airlock/internal/config"
+	"airlock/internal/daemon"
 	"airlock/internal/tide"
 )
 
@@ -27,18 +25,28 @@ type DaemonProbeResult struct {
 	InstanceID string
 }
 
-// Options configures injectable dependencies for in-memory CLI unit testing (AQTEST-004).
+// Options configures injectable dependencies for in-memory CLI unit testing (AQTEST-004) and UDS server composition.
 type Options struct {
-	Getenv      func(string) string
-	LookPath    func(string) (string, error)
-	ProbeDaemon func(socketPath string) DaemonProbeResult
+	Getenv        func(string) string
+	Environ       func() []string
+	LookPath      func(string) (string, error)
+	ProbeDaemon   func(socketPath string) DaemonProbeResult
+	BuildUDS      daemon.HandlerBuilder
+	Now           func() time.Time
+	DaemonContext context.Context
 }
 
 func defaultOptions() Options {
 	return Options{
-		Getenv:      os.Getenv,
-		LookPath:    exec.LookPath,
-		ProbeDaemon: probeDaemonOverUDS,
+		Getenv:   os.Getenv,
+		Environ:  os.Environ,
+		LookPath: exec.LookPath,
+		ProbeDaemon: func(socketPath string) DaemonProbeResult {
+			ok, id := daemon.ProbeDescribeUDS(socketPath, 500*time.Millisecond)
+			return DaemonProbeResult{Running: ok, InstanceID: id}
+		},
+		Now:           time.Now,
+		DaemonContext: context.Background(),
 	}
 }
 
@@ -65,11 +73,23 @@ func RunWithOptions(args []string, stdout, stderr io.Writer, opts Options) int {
 	if opts.Getenv == nil {
 		opts.Getenv = os.Getenv
 	}
+	if opts.Environ == nil {
+		opts.Environ = os.Environ
+	}
 	if opts.LookPath == nil {
 		opts.LookPath = exec.LookPath
 	}
 	if opts.ProbeDaemon == nil {
-		opts.ProbeDaemon = probeDaemonOverUDS
+		opts.ProbeDaemon = func(socketPath string) DaemonProbeResult {
+			ok, id := daemon.ProbeDescribeUDS(socketPath, 500*time.Millisecond)
+			return DaemonProbeResult{Running: ok, InstanceID: id}
+		}
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.DaemonContext == nil {
+		opts.DaemonContext = context.Background()
 	}
 
 	wantJSONErr := rawArgsWantJSON(args)
@@ -144,6 +164,10 @@ func RunWithOptions(args []string, stdout, stderr io.Writer, opts Options) int {
 		return runDoctor(pf, stdout, stderr, opts)
 	case "config":
 		return runConfig(pf, stdout, stderr, opts)
+	case "daemon":
+		return runDaemon(pf, stdout, stderr, opts)
+	case "clean":
+		return runClean(pf, stdout, stderr, opts)
 	default:
 		return writeUsageError(stdout, stderr, pf.jsonOut, fmt.Sprintf("unknown subcommand %q", subcmd))
 	}
@@ -226,6 +250,15 @@ func writeUsageError(stdout, stderr io.Writer, jsonOut bool, msg string) int {
 	return 2
 }
 
+func writeOperationalError(stdout, stderr io.Writer, jsonOut bool, code, msg string) int {
+	if jsonOut {
+		_, _ = io.WriteString(stdout, tide.FormatEnvelopeError(code, msg, false, ""))
+		return 1
+	}
+	_, _ = fmt.Fprintf(stderr, "airlock: %s\n", msg)
+	return 1
+}
+
 func isKnownHelpTopic(topic string) bool {
 	switch topic {
 	case "version", "doctor", "config", "daemon", "context", "clean", "help":
@@ -272,7 +305,6 @@ func runVersion(pf parsedFlags, stdout, stderr io.Writer) int {
 		return writeUsageError(stdout, stderr, false, "--contract requires --json")
 	}
 	if pf.contract {
-		// Strictly zero-access: emits build-embedded contract without reading env, disk, or network.
 		_, _ = io.WriteString(stdout, tide.FormatContract(Version))
 		return 0
 	}
@@ -351,7 +383,6 @@ func buildDoctorReport(opts Options) tide.DoctorReport {
 		}
 	}
 
-	// Check 1: Socket path budget (<= 103 bytes on macOS).
 	if err := config.ValidateSocketPathBudget(paths.SocketPath); err != nil {
 		checks = append(checks, tide.DoctorCheck{
 			ID:      "uds.socket_path_budget",
@@ -367,7 +398,6 @@ func buildDoctorReport(opts Options) tide.DoctorReport {
 		})
 	}
 
-	// Check 2: Read-only state root and file permission inspection (zero writes).
 	stateSafe := true
 	if err := config.InspectStateRootReadOnly(paths); err != nil {
 		stateSafe = false
@@ -389,7 +419,6 @@ func buildDoctorReport(opts Options) tide.DoctorReport {
 		})
 	}
 
-	// Determine service_state read-only without creating files or mutating mtimes.
 	serviceState := "stopped"
 	if stateSafe && len(paths.SocketPath) <= config.MaxSocketPathBytes {
 		if st, err := os.Lstat(paths.SocketPath); err == nil && st.Mode()&os.ModeSymlink == 0 && st.Mode()&os.ModeSocket != 0 && st.Mode().Perm()&0o077 == 0 {
@@ -399,8 +428,6 @@ func buildDoctorReport(opts Options) tide.DoctorReport {
 		}
 	}
 
-	// Check 3: Non-starting herdr-core (hc) binary availability check.
-	// Absence never warns or fails when the daemon is stopped (tide1.doctor.stopped-service).
 	hcName := opts.Getenv("AIRLOCK_HC_BIN")
 	if hcName == "" {
 		hcName = "hc"
@@ -530,52 +557,177 @@ func runConfig(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
 	return 2
 }
 
-func writeOperationalError(stdout, stderr io.Writer, jsonOut bool, code, msg string) int {
-	if jsonOut {
-		_, _ = io.WriteString(stdout, tide.FormatEnvelopeError(code, msg, false, ""))
-		return 1
+func runDaemon(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
+	if pf.contract || pf.dryRun || pf.all || pf.olderThanSet || pf.targetFlagSet {
+		return writeUsageError(stdout, stderr, pf.jsonOut, "unsupported flags for 'airlock daemon'")
 	}
-	_, _ = fmt.Fprintf(stderr, "airlock: %s\n", msg)
-	return 1
+	if len(pf.positionals) != 2 {
+		return writeUsageError(stdout, stderr, pf.jsonOut, "usage: airlock daemon <run | start | stop | restart | status> [--json]")
+	}
+
+	action := pf.positionals[1]
+	switch action {
+	case "run", "start", "stop", "restart", "status":
+	default:
+		return writeUsageError(stdout, stderr, pf.jsonOut, fmt.Sprintf("unknown daemon subcommand %q (expected run, start, stop, restart, or status)", action))
+	}
+
+	paths, err := config.ResolvePaths(opts.Getenv)
+	if err != nil {
+		return writeUsageError(stdout, stderr, pf.jsonOut, err.Error())
+	}
+	if err := config.ValidateSocketPathBudget(paths.SocketPath); err != nil {
+		return writeUsageError(stdout, stderr, pf.jsonOut, err.Error())
+	}
+
+	switch action {
+	case "run":
+		if pf.jsonOut {
+			return writeUsageError(stdout, stderr, true, "'airlock daemon run' does not accept --json")
+		}
+		if runErr := daemon.RunForeground(opts.DaemonContext, paths, Version, opts.BuildUDS); runErr != nil {
+			if errors.Is(runErr, config.ErrSocketPathTooLong) {
+				return writeUsageError(stdout, stderr, false, runErr.Error())
+			}
+			_, _ = fmt.Fprintf(stderr, "airlock: %v\n", runErr)
+			return 1
+		}
+		return 0
+
+	case "status":
+		rep, stErr := daemon.Status(paths)
+		if stErr != nil {
+			if errors.Is(stErr, config.ErrSocketPathTooLong) {
+				return writeUsageError(stdout, stderr, pf.jsonOut, stErr.Error())
+			}
+			return writeOperationalError(stdout, stderr, pf.jsonOut, "DAEMON_STATUS_FAILED", stErr.Error())
+		}
+		if pf.jsonOut {
+			out, _ := tide.FormatEnvelopeSuccess(rep, "")
+			_, _ = io.WriteString(stdout, out)
+			return 0
+		}
+		if rep.ServiceState == "running" && rep.PID != nil {
+			_, _ = fmt.Fprintf(stdout, "airlock daemon: running (socket: %s, pid: %d)\n", rep.SocketPath, *rep.PID)
+		} else {
+			_, _ = fmt.Fprintf(stdout, "airlock daemon: %s (socket: %s)\n", rep.ServiceState, rep.SocketPath)
+		}
+		return 0
+
+	case "start":
+		rep, alreadyRunning, startErr := daemon.StartBackground(paths, "", opts.Environ())
+		if startErr != nil {
+			return writeOperationalError(stdout, stderr, pf.jsonOut, "DAEMON_START_FAILED", startErr.Error())
+		}
+		if pf.jsonOut {
+			out, _ := tide.FormatEnvelopeSuccess(map[string]any{
+				"action":          "start",
+				"already_running": alreadyRunning,
+				"service_state":   rep.ServiceState,
+				"socket_path":     rep.SocketPath,
+				"pid":             rep.PID,
+				"instance_id":     rep.InstanceID,
+			}, "")
+			_, _ = io.WriteString(stdout, out)
+			return 0
+		}
+		if rep.PID != nil {
+			_, _ = fmt.Fprintf(stdout, "airlock daemon: running (socket: %s, pid: %d)\n", rep.SocketPath, *rep.PID)
+		} else {
+			_, _ = fmt.Fprintf(stdout, "airlock daemon: running (socket: %s)\n", rep.SocketPath)
+		}
+		return 0
+
+	case "stop":
+		stopped, stopErr := daemon.Stop(paths)
+		if stopErr != nil {
+			return writeOperationalError(stdout, stderr, pf.jsonOut, "DAEMON_STOP_FAILED", stopErr.Error())
+		}
+		if pf.jsonOut {
+			out, _ := tide.FormatEnvelopeSuccess(map[string]any{
+				"action":        "stop",
+				"was_running":   stopped,
+				"service_state": "stopped",
+				"socket_path":   paths.SocketPath,
+			}, "")
+			_, _ = io.WriteString(stdout, out)
+			return 0
+		}
+		_, _ = fmt.Fprintf(stdout, "airlock daemon: stopped (socket: %s)\n", paths.SocketPath)
+		return 0
+
+	case "restart":
+		_, stopErr := daemon.Stop(paths)
+		if stopErr != nil {
+			return writeOperationalError(stdout, stderr, pf.jsonOut, "DAEMON_STOP_FAILED", stopErr.Error())
+		}
+		rep, _, startErr := daemon.StartBackground(paths, "", opts.Environ())
+		if startErr != nil {
+			return writeOperationalError(stdout, stderr, pf.jsonOut, "DAEMON_START_FAILED", startErr.Error())
+		}
+		if pf.jsonOut {
+			out, _ := tide.FormatEnvelopeSuccess(map[string]any{
+				"action":        "restart",
+				"service_state": rep.ServiceState,
+				"socket_path":   rep.SocketPath,
+				"pid":           rep.PID,
+				"instance_id":   rep.InstanceID,
+			}, "")
+			_, _ = io.WriteString(stdout, out)
+			return 0
+		}
+		if rep.PID != nil {
+			_, _ = fmt.Fprintf(stdout, "airlock daemon: running (socket: %s, pid: %d)\n", rep.SocketPath, *rep.PID)
+		} else {
+			_, _ = fmt.Fprintf(stdout, "airlock daemon: running (socket: %s)\n", rep.SocketPath)
+		}
+		return 0
+	}
+	return 2
 }
 
-func probeDaemonOverUDS(socketPath string) DaemonProbeResult {
-	transport := &http.Transport{
-		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", socketPath)
-		},
+func runClean(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
+	if pf.contract {
+		return writeUsageError(stdout, stderr, pf.jsonOut, "'airlock clean' does not accept --contract")
 	}
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   500 * time.Millisecond,
+	if pf.targetFlagSet {
+		return writeUsageError(stdout, stderr, pf.jsonOut, "'airlock clean' supports global scope only and rejects -C / --target")
 	}
-	req, err := http.NewRequest(http.MethodGet, "http://localhost/aquarium/v1/describe", nil)
-	if err != nil {
-		return DaemonProbeResult{}
+	if len(pf.positionals) > 1 {
+		return writeUsageError(stdout, stderr, pf.jsonOut, "unexpected positional arguments to 'airlock clean'")
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return DaemonProbeResult{}
+
+	sel, selErr := daemon.ParseCleanSelector(pf.all, pf.olderThanSet, pf.olderThan, pf.dryRun, opts.Now())
+	if selErr != nil {
+		return writeUsageError(stdout, stderr, pf.jsonOut, selErr.Error())
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return DaemonProbeResult{}
+
+	paths, pathErr := config.ResolvePaths(opts.Getenv)
+	if pathErr != nil {
+		return writeUsageError(stdout, stderr, pf.jsonOut, pathErr.Error())
 	}
-	var desc struct {
-		Schema     string `json:"schema"`
-		Tool       string `json:"tool"`
-		InstanceID string `json:"instance_id"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&desc); err != nil {
-		return DaemonProbeResult{}
-	}
-	if desc.Schema == "aquarium.describe/v1" && desc.Tool == "airlock" {
-		return DaemonProbeResult{
-			Running:    true,
-			InstanceID: desc.InstanceID,
+
+	rep, cleanErr := daemon.CleanGlobal(paths, sel)
+	if cleanErr != nil {
+		if errors.Is(cleanErr, config.ErrSocketPathTooLong) || errors.Is(cleanErr, config.ErrUnsafeStatePath) {
+			return writeUsageError(stdout, stderr, pf.jsonOut, cleanErr.Error())
 		}
+		return writeOperationalError(stdout, stderr, pf.jsonOut, "CLEAN_FAILED", cleanErr.Error())
 	}
-	return DaemonProbeResult{}
+
+	if pf.jsonOut {
+		out, fmtErr := tide.FormatEnvelopeSuccess(rep, "")
+		if fmtErr != nil {
+			return writeOperationalError(stdout, stderr, true, "INTERNAL_ERROR", fmtErr.Error())
+		}
+		_, _ = io.WriteString(stdout, out)
+		return 0
+	}
+
+	mode := "cleaned"
+	if rep.DryRun {
+		mode = "dry-run"
+	}
+	_, _ = fmt.Fprintf(stdout, "airlock clean (%s, scope=%s): %d artifact(s), preserved config.yaml\n", mode, rep.Scope, rep.DeletedCount)
+	return 0
 }

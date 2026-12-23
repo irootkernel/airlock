@@ -29,7 +29,6 @@ func TestVersionAndContractSurfaces(t *testing.T) {
 		t.Fatalf("--version failed: code=%d out=%q", code, out.String())
 	}
 
-	// Option-position independence: --json before or after version.
 	for _, argv := range [][]string{{"version", "--json"}, {"--json", "version"}} {
 		out.Reset()
 		errBuf.Reset()
@@ -46,7 +45,6 @@ func TestVersionAndContractSurfaces(t *testing.T) {
 		}
 	}
 
-	// --contract without --json must exit 2 with empty stdout and stderr message.
 	out.Reset()
 	errBuf.Reset()
 	code = cli.Run([]string{"version", "--contract"}, &out, &errBuf)
@@ -54,7 +52,6 @@ func TestVersionAndContractSurfaces(t *testing.T) {
 		t.Fatalf("expected exit 2 on --contract without --json: code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 
-	// Zero-access version --contract --json even with invalid AIRLOCK_HOME.
 	out.Reset()
 	errBuf.Reset()
 	code = cli.RunWithOptions([]string{"version", "--contract", "--json"}, &out, &errBuf, cli.Options{
@@ -78,7 +75,6 @@ func TestVersionAndContractSurfaces(t *testing.T) {
 		t.Fatalf("unexpected contract payload: %#v", contract)
 	}
 
-	// Unknown flag in JSON/contract mode must emit tide.error/v1 INVALID_USAGE on stdout and exit 2.
 	out.Reset()
 	errBuf.Reset()
 	code = cli.Run([]string{"version", "--contract", "--json", "--definitely-unknown-flag"}, &out, &errBuf)
@@ -174,7 +170,6 @@ func TestDoctorZeroWriteAndStoppedServiceInvariant(t *testing.T) {
 		}
 	}
 
-	// Reject -C / --target with INVALID_USAGE (exit 2).
 	out.Reset()
 	errBuf.Reset()
 	code = cli.RunWithOptions([]string{"doctor", "-C", "/tmp", "--json"}, &out, &errBuf, opts)
@@ -182,7 +177,6 @@ func TestDoctorZeroWriteAndStoppedServiceInvariant(t *testing.T) {
 		t.Fatalf("expected INVALID_USAGE on doctor -C: code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 
-	// Overlong socket path (> 103 bytes) reports status: "blocked" and exits 1.
 	overlongOpts := opts
 	overlongOpts.Getenv = func(k string) string {
 		if k == "AIRLOCK_HOME" {
@@ -218,7 +212,6 @@ func TestConfigSubcommandLifecycle(t *testing.T) {
 	}
 
 	var out, errBuf bytes.Buffer
-	// show is read-only
 	if code := cli.RunWithOptions([]string{"config", "show"}, &out, &errBuf, opts); code != 0 {
 		t.Fatalf("config show failed: code=%d err=%q", code, errBuf.String())
 	}
@@ -226,7 +219,6 @@ func TestConfigSubcommandLifecycle(t *testing.T) {
 		t.Fatalf("config show must not create AIRLOCK_HOME")
 	}
 
-	// init creates config.yaml; second init exits 2
 	out.Reset()
 	errBuf.Reset()
 	if code := cli.RunWithOptions([]string{"config", "init"}, &out, &errBuf, opts); code != 0 {
@@ -238,7 +230,6 @@ func TestConfigSubcommandLifecycle(t *testing.T) {
 		t.Fatalf("duplicate config init must exit 2, got %d", code)
 	}
 
-	// reset succeeds
 	out.Reset()
 	errBuf.Reset()
 	if code := cli.RunWithOptions([]string{"config", "reset", "--json"}, &out, &errBuf, opts); code != 0 {
@@ -248,10 +239,65 @@ func TestConfigSubcommandLifecycle(t *testing.T) {
 		t.Fatalf("expected airlock.envelope/v1, got %q", out.String())
 	}
 
-	// unknown subcommand exits 2 on stderr
 	out.Reset()
 	errBuf.Reset()
 	if code := cli.RunWithOptions([]string{"config", "--definitely-unknown-subcommand"}, &out, &errBuf, opts); code != 2 || out.Len() != 0 || errBuf.Len() == 0 {
 		t.Fatalf("expected exit 2 on unknown config flag: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+}
+
+func TestDaemonStatusAndCleanCLIGrammar(t *testing.T) {
+	t.Parallel()
+
+	tmpBase, err := os.MkdirTemp("/tmp", "al-cln-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpBase) })
+
+	home := filepath.Join(tmpBase, "home")
+	opts := cli.Options{
+		Getenv: func(k string) string {
+			if k == "AIRLOCK_HOME" {
+				return home
+			}
+			return ""
+		},
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := cli.RunWithOptions([]string{"daemon", "status", "--json"}, &out, &errBuf, opts); code != 0 {
+		t.Fatalf("daemon status --json failed: code=%d err=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"service_state":"stopped"`) {
+		t.Fatalf("expected stopped service_state, got %q", out.String())
+	}
+	if _, statErr := os.Lstat(home); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("daemon status must be read-only on absent home")
+	}
+
+	for _, badArgs := range [][]string{
+		{"clean", "-C", "/tmp", "--all", "--json"},
+		{"clean", "--target=/tmp", "--all", "--json"},
+		{"clean", "--json"},
+		{"clean", "--all", "--older-than", "7d", "--json"},
+		{"clean", "--older-than", "0d", "--json"},
+		{"clean", "--older-than", "999999999999999999999d", "--json"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		code := cli.RunWithOptions(badArgs, &out, &errBuf, opts)
+		if code != 2 || errBuf.Len() != 0 || !strings.Contains(out.String(), `"INVALID_USAGE"`) {
+			t.Fatalf("expected exit 2 INVALID_USAGE for %v, got code=%d out=%q err=%q", badArgs, code, out.String(), errBuf.String())
+		}
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.RunWithOptions([]string{"clean", "--all", "--dry-run", "--json"}, &out, &errBuf, opts); code != 0 {
+		t.Fatalf("clean --all --dry-run --json failed: code=%d err=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"preserved_config":true`) {
+		t.Fatalf("expected preserved_config:true, got %q", out.String())
 	}
 }
