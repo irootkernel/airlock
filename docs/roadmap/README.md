@@ -32,7 +32,7 @@ Epic status is independent of child task status. Completing every child task doe
 | EPIC-001 | Establish TIDE-CLI/TIDE-1 surface, ~/.root-kernel/airlock home, daemon lifecycle, and Ginkgo/pytest harness | Completed |
 | EPIC-002 | Implement herdr-core (hc) / herdr session bridge, workspace pane scoping, OSC 7501, and I5 context_refs relay | Completed |
 | EPIC-003 | Implement Gul I1/I3 UDS endpoints, read-only pane.watch, and daemon-side stepup.key HMAC takeover security | Completed |
-| EPIC-004 | Finalize paired use-airlock skill, UDS/fake-hc qualification, and v0.1.0 release readiness | In Progress |
+| EPIC-004 | Finalize paired use-airlock skill, UDS/fake-hc qualification, and v0.1.0 release readiness | Completed |
 
 ## EPIC-000: Independent Tasks
 
@@ -54,7 +54,7 @@ Epic status is independent of child task status. Completing every child task doe
 
 Build the Go `1.27.5` CLI and daemon supervision foundation (`cmd/airlock`, `internal/cli`, `internal/config`, `internal/daemon`, `internal/tide`) conforming to [`docs/specs/tide-and-aquarium-tobe.md`](../specs/tide-and-aquarium-tobe.md), pin Ginkgo v2 + Gomega, implement `airlock version` (bare-SemVer `--json` and 6-surface `--contract --json` with embedded `tide-tree-sha256/v1`), `airlock doctor` (zero-write probe, `status` vs. `service_state: "running" | "stopped"`), `airlock config <show|init|reset>`, `airlock daemon <run|start|stop|restart|status>` (with `Gul D13` `AQUARIUM_CONTEXT` stripping), `airlock clean` (`global`-only scope), and `< 103`-byte `AIRLOCK_HOME` UDS path guards.
 
-**Detailed SOT:** [Airlock v0.1.0 MVP execution dossier](../todo/TODO-AIRLOCK-V010-MVP.md)
+**Canonical Outcomes:** [`docs/specs/cli-daemon-and-tide-contract.md`](../specs/cli-daemon-and-tide-contract.md), [`docs/specs/tide-and-aquarium-tobe.md`](../specs/tide-and-aquarium-tobe.md), [`TESTING.md`](../../TESTING.md) ([execution dossier](../todo/TODO-AIRLOCK-V010-MVP.md))
 
 | Task | Title | Summary | Status | Depends On |
 | --- | --- | --- | --- | --- |
@@ -72,7 +72,7 @@ Build the Go `1.27.5` CLI and daemon supervision foundation (`cmd/airlock`, `int
 
 Implement `internal/herdr` to discover active `herdr-core` (`hc`) and `herdr` panes without owning their lifecycle, enforce the registered-workspace & agent-allocated pane allowlist, track deterministic `pane_generation`, parse `OSC 7501` states (`idle`, `working`, `blocked`, `done`, `error`, `unknown`), and correlate `I5` `context_refs[]` (`airlock context`).
 
-**Detailed SOT:** [Airlock v0.1.0 MVP execution dossier](../todo/TODO-AIRLOCK-V010-MVP.md)
+**Canonical Outcomes:** [`docs/specs/uds-operations-and-osc7501.md`](../specs/uds-operations-and-osc7501.md) ([execution dossier](../todo/TODO-AIRLOCK-V010-MVP.md))
 
 | Task | Title | Summary | Status | Depends On |
 | --- | --- | --- | --- | --- |
@@ -89,7 +89,7 @@ Implement `internal/herdr` to discover active `herdr-core` (`hc`) and `herdr` pa
 
 Deliver the `0600` UDS server (`internal/uds`, `LOCAL_PEERCRED` same-UID guard, `Host: localhost`), Gul `Rev 1.7.0` `I1`/`I2`/`I3` discovery endpoints (`/aquarium/v1/describe`, `/aquarium/v1/operations`), bounded NDJSON read-only `pane.watch`, and `internal/security` (`32`-byte `0600` `stepup.key` `v1.<payload>.<sig>` HMAC-SHA256 verification, single-writer takeover lease, immediate expiry revocation, zero keystroke replay, and redacted `0600` takeover audit log).
 
-**Detailed SOT:** [Airlock v0.1.0 MVP execution dossier](../todo/TODO-AIRLOCK-V010-MVP.md)
+**Canonical Outcomes:** [`docs/specs/uds-operations-and-osc7501.md`](../specs/uds-operations-and-osc7501.md), [`docs/specs/stepup-and-takeover-security.md`](../specs/stepup-and-takeover-security.md) ([execution dossier](../todo/TODO-AIRLOCK-V010-MVP.md))
 
 | Task | Title | Summary | Status | Depends On |
 | --- | --- | --- | --- | --- |
@@ -98,7 +98,7 @@ Deliver the `0600` UDS server (`internal/uds`, `LOCAL_PEERCRED` same-UID guard, 
 
 ## EPIC-004: Finalize Paired use-airlock Skill, UDS/Fake-hc Qualification, and v0.1.0 Release Readiness
 
-**Status:** `In Progress`
+**Status:** `Completed`
 
 **Target Release:** `v0.1.0`
 
@@ -106,9 +106,9 @@ Deliver the `0600` UDS server (`internal/uds`, `LOCAL_PEERCRED` same-UID guard, 
 
 Reconcile `skills/use-airlock/` against shipped CLI/daemon envelopes, enroll system-installed `tide` (`v0.1.0`) `TMPDIR=/tmp tide check ./bin/airlock --cli --source-root .` and `hc` compatibility scenarios in `make test-deploy`, and prepare `v0.1.0` release artifacts ready for Aquarium `tool-catalog.json` (`terminal-bridge` soft slot) and post-`INIT-08` Gul `E35+` docking.
 
-**Detailed SOT:** [Airlock v0.1.0 MVP execution dossier](../todo/TODO-AIRLOCK-V010-MVP.md)
+**Canonical Outcomes:** [`skills/use-airlock/SKILL.md`](../../skills/use-airlock/SKILL.md), [`docs/ops/release-policy.md`](../ops/release-policy.md), [`CHANGELOG.md`](../../CHANGELOG.md) ([execution dossier](../todo/TODO-AIRLOCK-V010-MVP.md))
 
 | Task | Title | Summary | Status | Depends On |
 | --- | --- | --- | --- | --- |
 | TASK-009 | Finalize `skills/use-airlock`, embedded `tide-tree-sha256/v1` parity, and `make test-deploy` `tide check` gates | Sync `SKILL.md` (`< 10,000` B) and `references/*.md`, enroll `TMPDIR=/tmp tide check ./bin/airlock --cli --source-root .` and multi-client UDS takeover race/revocation stress checks in `make test-deploy`. | Completed | TASK-008 |
-| TASK-010 | Reconcile `CHANGELOG.md`, bilingual READMEs, and `darwin/arm64` static `v0.1.0` release gates | Pass `make test` and `make test-deploy` on `AIRLOCK_TEST_INSTALLED_BINARY` static builds and prepare `v0.1.0` candidate handoff. | Planned | TASK-009 |
+| TASK-010 | Reconcile `CHANGELOG.md`, bilingual READMEs, and `darwin/arm64` static `v0.1.0` release gates | Pass `make test` and `make test-deploy` on `AIRLOCK_TEST_INSTALLED_BINARY` static builds and prepare `v0.1.0` candidate handoff. | Completed | TASK-009 |

@@ -299,15 +299,40 @@ var _ = Describe("Local UDS daemon lifecycle, Gul I1/I3 bridge, multi-client rac
 		_ = inResp.Body.Close()
 		Expect(inResp.StatusCode).To(Equal(http.StatusOK))
 
-		// 6. Once the 2s TTL elapses, pane.input is immediately revoked (403 STEPUP_EXPIRED) without killing fakehc.
-		Eventually(func() int {
-			r, postErr := client.Post("http://localhost/api/v1/panes/t3/input", "application/json", strings.NewReader(inBody))
-			if postErr != nil {
-				return 0
+		// 6. Wait via read-only pane.status until the 2s lease expires (takeover.locked == false),
+		// then prove subsequent pane.input is immediately rejected (403 STEPUP_EXPIRED) with zero late bytes sent to fakehc.
+		Eventually(func() bool {
+			r, getErr := client.Get("http://localhost/api/v1/panes/t3")
+			if getErr != nil {
+				return true
 			}
-			_ = r.Body.Close()
-			return r.StatusCode
-		}, 4*time.Second, 100*time.Millisecond).Should(Equal(http.StatusForbidden))
+			defer func() { _ = r.Body.Close() }()
+			var stEnv struct {
+				Data struct {
+					Pane struct {
+						Takeover struct {
+							Locked bool `json:"locked"`
+						} `json:"takeover"`
+					} `json:"pane"`
+				} `json:"data"`
+			}
+			if json.NewDecoder(r.Body).Decode(&stEnv) != nil {
+				return true
+			}
+			return stEnv.Data.Pane.Takeover.Locked
+		}, 4*time.Second, 100*time.Millisecond).Should(BeFalse())
+
+		lateBody := fmt.Sprintf(
+			`{"lease_id":%q,"pane_generation":%d,"stepup_token":%q,"data_b64":%q}`,
+			winnerLease,
+			liveGen,
+			winnerToken,
+			base64.StdEncoding.EncodeToString([]byte("late\n")),
+		)
+		lateResp, err := client.Post("http://localhost/api/v1/panes/t3/input", "application/json", strings.NewReader(lateBody))
+		Expect(err).NotTo(HaveOccurred())
+		_ = lateResp.Body.Close()
+		Expect(lateResp.StatusCode).To(Equal(http.StatusForbidden))
 
 		// Inspect fakehc state file: input delivered once, AQUARIUM_CONTEXT stripped, zero invasive violations.
 		rawStateAfter, err := os.ReadFile(stateFile)

@@ -22,17 +22,17 @@ Deliver `airlock v0.1.0` (`darwin/arm64` static Go `1.27.1+` CLI & UDS daemon + 
 ## 3. Epic Checklists
 
 ### `EPIC-001` (`TASK-002`–`TASK-004`)
-- [ ] `airlock version` (`airlock v0.1.0`), `version --json` (bare SemVer `"0.1.0"`), 6-surface `version --contract --json` (`surfaces.service: uds`, `surfaces.mcp: {"supported":false}`, `surfaces.receipt: {"supported":false}`, `surfaces.clean.scopes: ["global"]`, `surfaces.config.supported: true`), and zero-write `doctor --contract --json` (`service_state: "stopped"` exits `0`).
-- [ ] `< 103`-byte UDS path length check and `0700` `<AIRLOCK_HOME>` initialization; `airlock config <show|init|reset>`; `daemon run|start|stop|restart|status` (stripping `AQUARIUM_CONTEXT` per `Gul D13`); and `clean (--older-than <Nd> | --all) [--dry-run] [--json]` (rejecting `-C`/`--target` and preserving `config.yaml`).
-- [ ] Ginkgo v2 + Gomega (`-race`) unit/int (including the 4 `tide-tree-sha256/v1` golden vectors) and Python `pytest` E2E harness green via `make test`.
+- [x] `airlock version` (`airlock v0.1.0`), `version --json` (bare SemVer `"0.1.0"`), 6-surface `version --contract --json` (`surfaces.service: uds`, `surfaces.mcp: {"supported":false}`, `surfaces.receipt: {"supported":false}`, `surfaces.clean.scopes: ["global"]`, `surfaces.config.supported: true`), and zero-write `doctor --contract --json` (`service_state: "stopped"` exits `0`).
+- [x] `< 103`-byte UDS path length check and `0700` `<AIRLOCK_HOME>` initialization; `airlock config <show|init|reset>`; `daemon run|start|stop|restart|status` (stripping `AQUARIUM_CONTEXT` per `Gul D13`); and `clean (--older-than <Nd> | --all) [--dry-run] [--json]` (rejecting `-C`/`--target` and preserving `config.yaml`).
+- [x] Ginkgo v2 + Gomega (`-race`) unit/int (including the 4 `tide-tree-sha256/v1` golden vectors) and Python `pytest` E2E harness green via `make test`.
 
 ### `EPIC-002` (`TASK-005`–`TASK-006`)
-- [ ] Non-starting `herdr-core` (`hc`) JSON adapter (`AIRLOCK_HC_BIN` seam) lists registered-workspace (`workspace_roots`) and agent-allocated panes (`aq:*` / `subagent_pane`) while excluding arbitrary personal shells.
-- [ ] `OSC 7501` (`\x1b]7501;state=...`) and `I5` `context_refs` (verified against the 2 official `Gul §7.3` `aq:git:{repo,worktree}` SHA-256 vectors) relayed as observation-only metadata with deterministic `pane_generation`.
+- [x] Non-starting `herdr-core` (`hc`) JSON adapter (`AIRLOCK_HC_BIN` seam) lists registered-workspace (`workspace_roots`) and agent-allocated panes (`aq:*` / `subagent_pane`) while excluding arbitrary personal shells.
+- [x] `OSC 7501` (`\x1b]7501;state=...`) and `I5` `context_refs` (verified against the 2 official `Gul §7.3` `aq:git:{repo,worktree}` SHA-256 vectors) relayed as observation-only metadata with deterministic `pane_generation`.
 
 ### `EPIC-003` (`TASK-007`–`TASK-008`)
-- [ ] `0600` UDS server enforces `LOCAL_PEERCRED` same-UID check, accepts `Host: localhost`, validates `I2` `Aquarium-*` headers, and serves Gul `Rev 1.7.0` `/aquarium/v1/describe` (`AQCB` digest vectors), `/aquarium/v1/operations` (closed `class` & 11-value `action_class`), `sessions.list`, `panes.list`, `pane.status`, and bounded NDJSON `pane.watch`.
-- [ ] `pane.takeover.acquire` / `pane.input` / `pane.resize` verify `32`-byte `0600` `stepup.key` `v1.<payload>.<sig>` HMAC-SHA256 tokens (`pane_id` + `pane_generation` + `<= 300s` expiry), enforce single-writer exclusivity, revoke immediately on expiry without killing `hc`, and write redacted `byte_count`-only `0600` `takeover-audit.jsonl` entries.
+- [x] `0600` UDS server enforces `LOCAL_PEERCRED` same-UID check, accepts `Host: localhost`, validates `I2` `Aquarium-*` headers, and serves Gul `Rev 1.7.0` `/aquarium/v1/describe` (`AQCB` digest vectors), `/aquarium/v1/operations` (closed `class` & 11-value `action_class`), `sessions.list`, `panes.list`, `pane.status`, and bounded NDJSON `pane.watch`.
+- [x] `pane.takeover.acquire` / `pane.input` / `pane.resize` verify `32`-byte `0600` `stepup.key` `v1.<payload>.<sig>` HMAC-SHA256 tokens (`pane_id` + `pane_generation` + `<= 300s` expiry), enforce single-writer exclusivity, revoke immediately on expiry without killing `hc`, and write redacted `byte_count`-only `0600` `takeover-audit.jsonl` entries.
 
 ### `EPIC-004` (`TASK-009`–`TASK-010`)
-- [ ] `skills/use-airlock` (`< 10,000` B `SKILL.md`) passes standalone link containment and `tide-tree-sha256/v1` parity; `TMPDIR=/tmp tide check ./bin/airlock --cli --source-root .`, `make test`, and `make test-deploy` pass on sealed `darwin/arm64` binary.
+- [x] `skills/use-airlock` (`< 10,000` B `SKILL.md`) passes standalone link containment and `tide-tree-sha256/v1` parity; `TMPDIR=/tmp tide check ./bin/airlock --cli --source-root .`, `make test`, and `make test-deploy` pass on sealed `darwin/arm64` binary.

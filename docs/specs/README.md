@@ -2,9 +2,9 @@
 
 This directory owns the **AS-IS** maintainer-facing specifications for Airlock's Aquarium TO-BE (`First Impact` `v0.2.0`) & `TIDE v1.0` contracts, CLI and daemon lifecycle, Gul `I1`/`I2`/`I3`/`I5` (`Rev 1.7.0`) Unix domain socket operations, `herdr-core` (`hc`) & `OSC 7501` relay, and `stepup.key` HMAC takeover defense-in-depth.
 
-## Bootstrap Status Note
+## Implementation Status (`v0.1.0`)
 
-At initial repository bootstrap (`v0.1.0 - Unreleased`), only the walking-skeleton CLI entrypoint (`cmd/airlock`) and repository verification harness (`Makefile`, `scripts/check_markdown_links.py`) are executable; full daemon, UDS `I1`/`I3` handlers, `herdr-core` (`hc`) adapters, and HMAC step-up enforcement are scheduled in [`docs/roadmap/README.md`](../roadmap/README.md) (`EPIC-001`–`EPIC-004`) and frozen here as the self-contained authoritative contracts for blind-room `v0.1.0` delivery.
+All `v0.1.0` contracts documented in this directory (`EPIC-001`–`EPIC-004` in [`docs/roadmap/README.md`](../roadmap/README.md)) are implemented across `cmd/airlock`, `internal/{cli,config,daemon,herdr,security,tide,uds}`, and `skills/use-airlock` and verified by `make test` and `make test-deploy`.
 
 ## Detailed Specifications
 

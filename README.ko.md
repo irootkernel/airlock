@@ -8,27 +8,30 @@
 
 ## 핵심 특징
 
-- **외부 포트 제로 & `Gul` 단일 관문 정합 (`D53`):** 자체 웹 UI나 TCP 포트를 일절 열지 않고 오직 `~/.root-kernel/airlock/run/airlock.sock` (`mode 0600`, 약 `51`바이트 <= macOS `103`바이트 한도, `peer_check: "uid"`) 로컬 소켓만 제공합니다.
-- **세션 생명주기 완전 분리 & 무중단 옵트아웃 (`ADR-0058`):** `/dev/ptmx` 멀티플렉서를 새로 만들지 않고 기존 `herdr` / `hc`를 브리지하므로 `Gul`이나 `airlock`을 재시작해도 실행 중인 터미널 작업이 끊기지 않습니다. 데몬이 꺼져(`stopped`) 있어도 `airlock doctor`는 `status: "ready", service_state: "stopped"`(`exit 0`)를 반환해 어떤 워크플로도 막지 않습니다.
-- **스코프 제한 `OSC 7501` + `I5` `context_refs` 실시간 관제:** 임의 루트 셸 노출을 차단하고 등록된 워크스페이스 소속 패인 및 에이전트 할당 패인(`hc` / `--subagent-pane`)만 노출하여, `blocked`(승인/질문 대기) 상태인 워커 패인을 정확히 찾아 확인할 수 있게 합니다.
-- **데몬 자체 심층 방어 (`Step-Up` HMAC 토큰 & 단일 독점 제어):** 기본 연결은 읽기 전용(`pane.watch`)이며, 키 입력·리사이즈(`pane.input` / `pane.resize`)는 `~/.root-kernel/airlock/run/stepup.key`(`0600`)로 서명된 단기 HMAC 토큰(`pane_id` + `pane_generation` + 5분 `expires_at`), 단일 입력자 독점 잠금, 재접속 키 재생 금지를 통과해야만 허용됩니다. 만료 시 하위 `herdr` 세션은 살려 둔 채 입력 스트림만 즉시 회수합니다.
-- **`TIDE-CLI` 및 `TIDE-1` 네이티브 호환 (`0` MCP):** 전 도구 통일 명령어인 `version`, `doctor`, `daemon <run|start|stop|restart|status>`와 페어링 스킬 `skills/use-airlock`(`tide-tree-sha256/v1`)을 제공합니다.
+- **외부 포트 제로 & `Gul` 단일 관문 정합 (`D53`):** 자체 웹 UI나 TCP 포트를 일절 열지 않고 오직 `${AIRLOCK_HOME:-${ROOT_KERNEL_HOME:-~/.root-kernel}/airlock}/run/airlock.sock` (`mode 0600`, 약 `51`바이트 <= macOS `103`바이트 한도, `peer_check: "uid"`) 로컬 소켓만 제공합니다.
+- **세션 생명주기 완전 분리 & 무중단 옵트아웃 (`ADR-0058`):** `/dev/ptmx` 멀티플렉서를 새로 만들지 않고 기존 `herdr` / `hc`를 비침습적으로 브리지하므로 `Gul`이나 `airlock`을 재시작해도 실행 중인 터미널 작업이 끊기지 않습니다. 데몬이 꺼져(`stopped`) 있어도 `airlock doctor`는 파일 쓰기 없이 `status: "ready", service_state: "stopped"`(`exit 0`)를 반환해 어떤 워크플로도 막지 않습니다.
+- **스코프 제한 `OSC 7501` + `I5` `context_refs` 실시간 관제:** 임의 개인 셸 노출을 차단하고 등록된 워크스페이스(`workspace_roots`) 소속 패인 및 에이전트 할당 패인(`hc` `subagent_pane` / `aq:*`)만 노출하여, `aq:git:{repo,worktree}` 등 상관관계 참조와 함께 `blocked`(승인/질문 대기) 상태인 워커 패인을 즉시 식별할 수 있게 합니다.
+- **데몬 자체 심층 방어 (`Step-Up` HMAC 토큰 & 단일 독점 제어):** 기본 연결은 읽기 전용(`pane.watch`)이며, 키 입력·리사이즈(`pane.input` / `pane.resize`)는 `<AIRLOCK_HOME>/run/stepup.key`(`0600`, `32`바이트)로 서명된 단기 `v1.<payload>.<sig>` HMAC-SHA256 토큰(`pane_id` + `pane_generation` + `<= 300s` `expires_at`), 단일 입력자 독점 잠금, 재접속 키 재생 금지를 통과해야만 허용됩니다. 감사 로그(`logs/takeover-audit.jsonl`, `0600`)에는 키 내용 없이 `byte_count`만 기록되며, 만료 시 하위 `herdr` 세션은 살려 둔 채 입력 리스만 즉시 회수합니다.
+- **`TIDE v1.0` (`TIDE-CLI` 및 `TIDE-1`) 네이티브 호환 (`0` MCP):** 전 도구 통일 명령어인 `version`, `doctor`, `config`, `daemon`, `context`, `global` 스코프 `clean`과 페어링 스킬 `skills/use-airlock`(`tide-tree-sha256/v1`)을 제공합니다.
 
-## 예정 CLI 및 데몬 명령어 (`v0.1.0`)
+## CLI 및 데몬 명령어 (`v0.1.0`)
 
 ```bash
-# TIDE-CLI 및 TIDE-1 인트로스펙션
+# TIDE-CLI 및 TIDE-1 인트로스펙션 (무쓰기 읽기 전용)
 airlock version [--json | --contract --json]
 airlock doctor [--json | --contract --json]
 
-# TIDE-CLI 로컬 UDS 데몬 제어
+# 사용자 전역 설정 관리 (<AIRLOCK_HOME>/config.yaml, mode 0600)
+airlock config <show | init | reset> [--json]
+
+# 로컬 UDS 데몬 제어 (Gul D13에 따라 AQUARIUM_CONTEXT 제거)
 airlock daemon run
 airlock daemon status [--json]
-airlock daemon start | stop | restart
+airlock daemon start | stop | restart [--json]
 
-# 상관관계 참조 조회 및 로컬 아티팩트 정리
+# 상관관계 참조 조회 및 전역 런타임 아티팩트 정리 (config.yaml 항상 보존)
 airlock context [--json]
-airlock clean [--dry-run] [--json]
+airlock clean (--older-than <Nd> | --all) [--dry-run] [--json]
 ```
 
 ## 로컬 개발 시작하기
@@ -38,7 +41,8 @@ airlock clean [--dry-run] [--json]
 ```bash
 make test-prepare   # 읽기 전용 포맷·vet·Markdown 상대 링크/#앵커 무결성 검사
 make test           # 전체 로컬 테스트 게이트: prepare -> unit -> int -> e2e
-make build          # ./bin/airlock 바이너리 빌드
+make test-deploy    # 배포 티어 TIDE v1.0 적합성 및 멀티 클라이언트 UDS 경합 검증
+make build          # 정적 ./bin/airlock 바이너리 빌드
 ```
 
 상세 테스트 계약은 [`TESTING.md`](TESTING.md), 아키텍처·보안 명세·데몬 운영 런북·ADR·로드맵은 [`docs/README.md`](docs/README.md)에서 확인할 수 있습니다.

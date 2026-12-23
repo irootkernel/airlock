@@ -25,11 +25,11 @@ Automated tests verify CLI/`TIDE-1` wire contracts, UDS socket permissions (`070
 
 | Stage | Boundary & Ownership |
 | --- | --- |
-| `test-prepare` | Read-only `gofmt -l` formatting check, `go vet ./...`, full-repository Markdown relative-link and `#heading-anchor` reachability (`scripts/check_markdown_links.py`), Python harness lint/format check, conditional `seachart check`, and `git --no-pager diff --check`. |
-| `test-unit` | Pure in-memory Go unit suites (`./internal/...`) covering `TIDE-CLI` option parsing, `OSC 7501` state machine transitions (`idle`, `working`, `blocked`, `done`, `error`, `unknown`), `I5` `context_refs` sanitization, registered-workspace pane allowlist filtering, HMAC `stepup` token verification/expiry/generation-mismatch rejection, and single-writer takeover lock arbitration over in-memory fakes with zero sockets or subprocesses (`AQTEST-004`). |
-| `test-int` | Local-boundary Go integration suites (`./tests/integration/...` and `./cmd/...`) exercising real Unix domain sockets under short `< 103`-byte temporary paths (`0700` dir, `0600` `airlock.sock` and `stepup.key`), macOS `LOCAL_PEERCRED` UID verification, HTTP/stream `I1`/`I3` endpoints (`/aquarium/v1/describe`, `/aquarium/v1/operations`, `pane.watch`, `pane.input` revocation on expiry leaving the underlying fake `hc` session alive), using a 1x-compiled parameterized fake `hc` binary (`AQTEST-005`). |
-| `test-e2e` | Black-box Python `pytest` suites (`tests/e2e/`) compiling `./cmd/airlock` once per session (or honoring `AIRLOCK_TEST_INSTALLED_BINARY`) and testing `airlock version` (bare-SemVer `--json` and 6-surface `--contract --json` in neutral `/tmp`), `airlock doctor` (`service_state: "stopped"` vs `"running"`), `airlock config <show|init|reset>`, `airlock clean` (`global` scope), `airlock daemon run|status|stop` against isolated `AIRLOCK_HOME` roots, and paired `skills/use-airlock` `tide-tree-sha256/v1` parity (`AQTEST-006`). |
-| `test-deploy` | Disjoint heavy/compatibility deploy-tier gate reserved for system-installed `tide` (`v0.1.0`) `TMPDIR=/tmp tide check ./bin/airlock --cli --source-root .` binary conformance and optional `herdr-core` (`hc`) compatibility rehearsals in disposable environments. Emits an evidence-backed `not applicable` status (`exit 0`) during initial `v0.1.0` walking-skeleton bootstrap before `EPIC-001`..`004` enroll `tide check` (`AQTEST-007`). |
+| `test-prepare` | Read-only `gofmt -l cmd internal tests` formatting check, `go vet ./...`, full-repository Markdown relative-link and `#heading-anchor` reachability (`scripts/check_markdown_links.py`), Python harness lint/format check, conditional `seachart check`, and `git --no-pager diff --check`. |
+| `test-unit` | Pure in-memory Go unit suites (`./internal/...`) covering `TIDE-CLI` option parsing, `tide-tree-sha256/v1` golden vectors, `OSC 7501` state machine transitions (`idle`, `working`, `blocked`, `done`, `error`, `unknown`), `I5` `context_refs` sanitization and `Gul §7.3` vectors, registered-workspace pane allowlist filtering, `Gul §9.1` `AQCB` digest vectors, HMAC `stepup` token verification/expiry/generation-mismatch rejection, and single-writer takeover lock arbitration over in-memory fakes with zero sockets or subprocesses (`AQTEST-004`). |
+| `test-int` | Local-boundary Go integration suites (`./tests/integration/...`) exercising real Unix domain sockets under short `< 103`-byte temporary paths (`0700` dir, `0600` `airlock.sock` and `stepup.key`), macOS `LOCAL_PEERCRED` UID verification, HTTP/stream `I1`/`I3` endpoints (`/aquarium/v1/describe`, `/aquarium/v1/operations`, `pane.watch`, 16-client `pane.takeover.acquire` contention, and `pane.input` revocation on expiry leaving the underlying fake `hc` session alive), using a 1x-compiled parameterized fake `hc` binary (`AQTEST-005`). |
+| `test-e2e` | Black-box Python `pytest` suites (`tests/e2e/`) compiling `./cmd/airlock` once per session (or honoring `AIRLOCK_TEST_INSTALLED_BINARY`) and testing `airlock version` (bare-SemVer `--json` and 6-surface `--contract --json` in neutral `/tmp`), `airlock doctor` (`service_state: "stopped"` vs `"running"`), `airlock config <show|init|reset>`, `airlock clean` (`global` scope), `airlock daemon start|status|restart|stop` against isolated `AIRLOCK_HOME` roots, and paired `skills/use-airlock` `tide-tree-sha256/v1` parity (`AQTEST-006`). |
+| `test-deploy` | Disjoint heavy/compatibility deploy-tier gate executing system-installed `tide` (`v0.1.0`) `TMPDIR=/tmp tide check <binary> --cli --source-root .` (when present on `PATH`) plus `scripts/verify_deploy_gate.py` `TIDE v1.0` binary conformance and 12-worker multi-client UDS takeover race/revocation stress qualification against `fakehc` (`AQTEST-007`). |
 
 All transient UDS test roots use short paths (`< 103`-byte macOS `sun_path` limit), clean up on pass, and preserve out-of-worktree diagnostic directories only on failure (`AQTEST-011`).
 
@@ -37,8 +37,8 @@ All transient UDS test roots use short paths (`< 103`-byte macOS `sun_path` limi
 
 | Language and layer | Framework | Dependency evidence | Command | Waiver |
 | --- | --- | --- | --- | --- |
-| Go unit (`internal/...`) | Ginkgo v2 + Gomega (`-race`, fallback `go test -race` on bootstrap stub before `EPIC-001` pins Ginkgo/Gomega) | `go.mod` (`go 1.27.5`), pinned `ginkgo/v2` & `gomega` in `EPIC-001` | `make test-unit` | None |
-| Go integration (`tests/integration/...`, `cmd/...`) | Ginkgo v2 + Gomega (`-race`) | `go.mod` (`go 1.27.5`) | `make test-int` | None |
+| Go unit (`internal/...`) | Ginkgo v2 + Gomega (`-race`) | `go.mod` (`go 1.27.5`, `ginkgo/v2 v2.40.2`, `gomega v1.47.4`) | `make test-unit` | None |
+| Go integration (`tests/integration/...`) | Ginkgo v2 + Gomega (`-race`) | `go.mod` (`go 1.27.5`, `ginkgo/v2 v2.40.2`, `gomega v1.47.4`) | `make test-int` | None |
 | Python black-box CLI & daemon E2E (`tests/e2e/`) | Native `pytest` functions & plain `assert` | `pyproject.toml`, `requirements.txt` | `make test-e2e` | None |
 
 ## Gaori Mapping
@@ -52,7 +52,7 @@ Outer-layer Gaori wraps root `Makefile` targets via `.gaori/tester.yaml` (`versi
 | `unit` | `make test-unit` | Ginkgo v2 (`internal/...`) | `ginkgo` | `300` |
 | `int` | `make test-int` | Ginkgo v2 (`tests/integration/...`) | `ginkgo` | `300` |
 | `e2e` | `make test-e2e` | Python `pytest` (`tests/e2e`) | `pytest` | `600` |
-| `deploy` | `make test-deploy` | System-installed `tide check` & `hc` compatibility | `generic` | `900` |
+| `deploy` | `make test-deploy` | `tide check` & multi-client UDS deploy qualification | `generic` | `900` |
 
 ## E2E Environment
 
@@ -60,7 +60,7 @@ Outer-layer Gaori wraps root `Makefile` targets via `.gaori/tester.yaml` (`versi
 
 ## Language Diagnostics
 
-- `gofmt -l cmd internal` enforces canonical Go formatting in `test-prepare` without mutating tracked files.
+- `gofmt -l cmd internal tests` enforces canonical Go formatting in `test-prepare` without mutating tracked files.
 - `go vet ./...` and `.golangci.yml` linters check static Go correctness.
 - `-race` enables the Go race detector across concurrent UDS stream, lock, and token-expiry suites on `darwin/arm64`.
 - `ruff format --check` and `ruff check` validate Python helper and E2E scripts under `scripts/` and `tests/`.
