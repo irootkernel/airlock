@@ -29,7 +29,7 @@ Epic status is independent of child task status. Completing every child task doe
 | Epic | Title | Status |
 | --- | --- | --- |
 | EPIC-000 | Independent tasks | In Progress |
-| EPIC-001 | Establish TIDE-CLI/TIDE-1 surface, ~/.root-kernel/airlock home, daemon lifecycle, and Ginkgo/pytest harness | In Progress |
+| EPIC-001 | Establish TIDE-CLI/TIDE-1 surface, ~/.root-kernel/airlock home, daemon lifecycle, and Ginkgo/pytest harness | Completed |
 | EPIC-002 | Implement herdr-core (hc) / herdr session bridge, workspace pane scoping, OSC 7501, and I5 context_refs relay | Planned |
 | EPIC-003 | Implement Gul I1/I3 UDS endpoints, read-only pane.watch, and daemon-side stepup.key HMAC takeover security | Planned |
 | EPIC-004 | Finalize paired use-airlock skill, UDS/fake-hc qualification, and v0.1.0 release readiness | Planned |
@@ -46,7 +46,7 @@ Epic status is independent of child task status. Completing every child task doe
 
 ## EPIC-001: Establish TIDE-CLI/TIDE-1 Surface, ~/.root-kernel/airlock Home, Daemon Lifecycle, and Ginkgo/pytest Harness
 
-**Status:** `In Progress`
+**Status:** `Completed`
 
 **Target Release:** `v0.1.0`
 
@@ -60,7 +60,7 @@ Build the Go `1.27.5` CLI and daemon supervision foundation (`cmd/airlock`, `int
 | --- | --- | --- | --- | --- |
 | TASK-002 | Implement `TIDE-CLI` `version`, `doctor` (`service_state`), `config`, and `tide-tree-sha256/v1` skill digest | Deliver bare-SemVer `version --json`, 6-surface zero-access `version --contract --json` (`surfaces.service: uds`, `0` MCP), zero-write `doctor` (`tide.doctor/v1`), `config <show|init|reset>`, and `< 103`-byte `~/.root-kernel/airlock` home/permission validation. | Completed | TASK-001 |
 | TASK-003 | Implement `airlock daemon <run/start/stop/restart/status>` and `airlock clean` (`global` scope) | Build foreground/background UDS lifecycle management (`flock`, `D13` `AQUARIUM_CONTEXT` stripping, graceful signal drain) and `global`-scope `clean` (`--older-than <Nd> \| --all`, preserving `config.yaml`) leaving external processes untouched. | Completed | TASK-002 |
-| TASK-004 | Establish Ginkgo v2 + Gomega (`-race`) unit/int suites and Python `pytest` E2E harness | Pin `ginkgo/v2` and `gomega`, add 1x-compiled fake `hc` integration helper (`AIRLOCK_HC_BIN`) and `AIRLOCK_TEST_INSTALLED_BINARY` E2E tests, and pass `make test`. | Planned | TASK-002; TASK-003 |
+| TASK-004 | Establish Ginkgo v2 + Gomega (`-race`) unit/int suites and Python `pytest` E2E harness | Pin `ginkgo/v2` and `gomega`, add 1x-compiled fake `hc` integration helper (`AIRLOCK_HC_BIN`) and `AIRLOCK_TEST_INSTALLED_BINARY` E2E tests, and pass `make test`. | Completed | TASK-002; TASK-003 |
 
 ## EPIC-002: Implement herdr-core (hc) / herdr Session Bridge, Workspace Pane Scoping, OSC 7501, and I5 context_refs Relay
 

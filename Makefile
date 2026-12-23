@@ -38,7 +38,7 @@ test:
 	@$(MAKE) --no-print-directory test-e2e
 
 test-prepare:
-	@test -z "$$(gofmt -l cmd internal)" || { echo "error: unformatted Go sources:"; gofmt -l cmd internal >&2; exit 1; }
+	@test -z "$$(gofmt -l cmd internal tests)" || { echo "error: unformatted Go sources:"; gofmt -l cmd internal tests >&2; exit 1; }
 	go vet ./...
 	$(PYTHON) -I -B scripts/check_markdown_links.py --repository .
 	@if command -v "$(RUFF)" >/dev/null 2>&1; then "$(RUFF)" format --check scripts tests && "$(RUFF)" check scripts tests; fi
@@ -80,5 +80,5 @@ build:
 	go build -trimpath -o bin/airlock ./cmd/airlock
 
 fmt:
-	gofmt -w cmd internal
+	gofmt -w cmd internal tests
 	@if command -v "$(RUFF)" >/dev/null 2>&1; then "$(RUFF)" format scripts tests; fi
