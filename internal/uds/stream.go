@@ -39,14 +39,15 @@ func (s *Server) handlePaneWatch(w http.ResponseWriter, r *http.Request, paneID 
 		tailLines = n
 	}
 
-	pane, initialLines, err := s.bridge.ReadPaneSnapshot(r.Context(), paneID, cfg.WorkspaceRoots, tailLines, s.leaseLookup)
+	pane, initialLines, err := s.router.ReadPaneSnapshot(r.Context(), paneID, tailLines, s.leaseLookup)
 	if err != nil {
 		writeHerdrError(w, err, hdr.RequestID)
 		return
 	}
 
+	canonicalID := pane.PaneID
 	flusher, canFlush := w.(http.Flusher)
-	eventsCh, unsub := s.watchHub.SubscribeWithSeed(paneID, &WatchSeed{
+	eventsCh, unsub := s.watchHub.SubscribeWithSeed(canonicalID, &WatchSeed{
 		Pane:  pane,
 		Lines: initialLines,
 	})
@@ -101,7 +102,7 @@ func (s *Server) handlePaneWatch(w http.ResponseWriter, r *http.Request, paneID 
 				if err := writeNDJSONFrame(w, flusher, canFlush, map[string]any{
 					"type":            "snapshot",
 					"seq":             seq,
-					"pane_id":         paneID,
+					"pane_id":         canonicalID,
 					"pane_generation": lastGen,
 					"lines":           ev.Lines,
 					"osc7501":         osc,
@@ -115,7 +116,7 @@ func (s *Server) handlePaneWatch(w http.ResponseWriter, r *http.Request, paneID 
 				if err := writeNDJSONFrame(w, flusher, canFlush, map[string]any{
 					"type":            "output",
 					"seq":             seq,
-					"pane_id":         paneID,
+					"pane_id":         canonicalID,
 					"pane_generation": lastGen,
 					"chunk":           ev.Chunk,
 					"ts":              s.now().UTC().Format(time.RFC3339),
@@ -141,7 +142,7 @@ func (s *Server) handlePaneWatch(w http.ResponseWriter, r *http.Request, paneID 
 				if err := writeNDJSONFrame(w, flusher, canFlush, map[string]any{
 					"type":            "status",
 					"seq":             seq,
-					"pane_id":         paneID,
+					"pane_id":         canonicalID,
 					"pane_generation": lastGen,
 					"osc7501":         osc,
 					"takeover":        tk,

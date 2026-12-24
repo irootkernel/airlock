@@ -218,7 +218,7 @@ var _ = Describe("Gul Rev 1.7.0 I1/I2/I3 UDS protocol handlers (in-memory)", fun
 		fixedNow := time.Date(2026, 12, 23, 2, 0, 0, 0, time.UTC)
 		hcClient := &memHerdrClient{
 			running: true,
-			core:    herdr.CoreInfo{ID: "core_default", PID: 987, Version: "0.1.22"},
+			core:    herdr.CoreInfo{ID: "core_default", PID: 987, Version: "0.1.23"},
 			terminals: []herdr.RawTerminal{
 				{
 					Address:          "t3",
@@ -228,7 +228,6 @@ var _ = Describe("Gul Rev 1.7.0 I1/I2/I3 UDS protocol handlers (in-memory)", fun
 					ProgramStartedMs: 1798000000500,
 					Cwd:              "/Users/example/src/project",
 					Status:           &herdr.RawStatus{State: "blocked", Kind: "permission", App: "claude"},
-					Labels:           map[string]string{"subagent_pane": "1"},
 				},
 			},
 			lines: map[string][]string{
@@ -273,10 +272,10 @@ var _ = Describe("Gul Rev 1.7.0 I1/I2/I3 UDS protocol handlers (in-memory)", fun
 		reqPanes.Header.Set("Aquarium-Passive-Read", "1")
 		srv.ServeHTTP(recPanes, reqPanes)
 		Expect(recPanes.Code).To(Equal(http.StatusOK))
-		Expect(recPanes.Body.String()).To(ContainSubstring(`"pane_id":"t3"`))
+		Expect(recPanes.Body.String()).To(ContainSubstring(`"pane_id":"core:default:t3"`))
 
 		watchCtx, cancelWatch := context.WithCancel(context.Background())
-		reqWatch := httptest.NewRequest(http.MethodGet, "http://localhost/api/v1/panes/t3/watch?tail_lines=2", nil).WithContext(watchCtx)
+		reqWatch := httptest.NewRequest(http.MethodGet, "http://localhost/api/v1/panes/core:default:t3/watch?tail_lines=2", nil).WithContext(watchCtx)
 		recWatch := newSyncStreamRecorder()
 
 		doneCh := make(chan struct{})
@@ -291,8 +290,8 @@ var _ = Describe("Gul Rev 1.7.0 I1/I2/I3 UDS protocol handlers (in-memory)", fun
 
 		hub.Broadcast(uds.WatchEvent{
 			Type:           "output",
-			PaneID:         "t3",
-			PaneGeneration: herdr.ComputePaneGeneration("core_default", "t3", 1798000000000, 1798000000500),
+			PaneID:         "core:default:t3",
+			PaneGeneration: herdr.ComputeCorePaneGeneration("core_default", "t3", 1798000000000, 1798000000500),
 			Chunk:          "delta-line\n",
 		})
 
@@ -331,7 +330,7 @@ var _ = Describe("Gul Rev 1.7.0 I1/I2/I3 UDS protocol handlers (in-memory)", fun
 		fixedNow := time.Date(2026, 12, 23, 2, 0, 0, 0, time.UTC)
 		hcClient := &memHerdrClient{
 			running: true,
-			core:    herdr.CoreInfo{ID: "core_default", PID: 987, Version: "0.1.22"},
+			core:    herdr.CoreInfo{ID: "core_default", PID: 987, Version: "0.1.23"},
 			terminals: []herdr.RawTerminal{
 				{
 					Address:          "t3",
@@ -340,7 +339,6 @@ var _ = Describe("Gul Rev 1.7.0 I1/I2/I3 UDS protocol handlers (in-memory)", fun
 					CreatedMs:        1798000000000,
 					ProgramStartedMs: 1798000000500,
 					Cwd:              "/Users/example/src/project",
-					Labels:           map[string]string{"subagent_pane": "1"},
 				},
 			},
 			lines: map[string][]string{
@@ -369,7 +367,7 @@ var _ = Describe("Gul Rev 1.7.0 I1/I2/I3 UDS protocol handlers (in-memory)", fun
 		for i := range watchers {
 			ctxs[i], cancels[i] = context.WithCancel(context.Background())
 			recs[i] = newSyncStreamRecorder()
-			req := httptest.NewRequest(http.MethodGet, "http://localhost/api/v1/panes/t3/watch", nil).WithContext(ctxs[i])
+			req := httptest.NewRequest(http.MethodGet, "http://localhost/api/v1/panes/core:default:t3/watch", nil).WithContext(ctxs[i])
 			wg.Add(1)
 			go func(idx int, r *http.Request) {
 				defer wg.Done()
@@ -377,7 +375,6 @@ var _ = Describe("Gul Rev 1.7.0 I1/I2/I3 UDS protocol handlers (in-memory)", fun
 			}(i, req)
 		}
 
-		// Wait for all 5 watchers to receive their initial snapshot frame.
 		for i := range watchers {
 			idx := i
 			Eventually(func() int {
@@ -385,7 +382,6 @@ var _ = Describe("Gul Rev 1.7.0 I1/I2/I3 UDS protocol handlers (in-memory)", fun
 			}).Should(BeNumerically(">=", 1))
 		}
 
-		// Append 1 new line upstream; the single shared poller must fan it out to all 5 watchers.
 		hcClient.AppendLine("t3", "shared-fanout-line")
 		for i := range watchers {
 			idx := i
@@ -394,7 +390,6 @@ var _ = Describe("Gul Rev 1.7.0 I1/I2/I3 UDS protocol handlers (in-memory)", fun
 			}).Should(ContainSubstring("shared-fanout-line"))
 		}
 
-		// Disconnect all 5 watchers and verify the shared background poller stops cleanly.
 		for i := range watchers {
 			cancels[i]()
 		}

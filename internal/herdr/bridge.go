@@ -2,19 +2,49 @@ package herdr
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
-// SessionSummary describes an active herdr-core multiplexer session for GET /api/v1/sessions.
+// SessionSummary describes an active herdr-tui or herdr-core multiplexer session for GET /api/v1/sessions.
 type SessionSummary struct {
-	SessionID string `json:"session_id"`
-	Runtime   string `json:"runtime"`
-	Version   string `json:"version"`
-	PID       int    `json:"pid"`
-	PaneCount int    `json:"pane_count"`
+	SessionID      string `json:"session_id"`
+	SessionName    string `json:"session_name"`
+	Runtime        string `json:"runtime"`
+	Version        string `json:"version"`
+	PID            int    `json:"pid"`
+	WorkspaceCount int    `json:"workspace_count"`
+	PaneCount      int    `json:"pane_count"`
+}
+
+// TabSummary describes a tab inside a herdr-tui workspace for GET /api/v1/workspaces.
+type TabSummary struct {
+	TabID      string `json:"tab_id"`
+	LocalTabID string `json:"local_tab_id"`
+	Name       string `json:"name"`
+	Focused    bool   `json:"focused"`
+	PaneCount  int    `json:"pane_count"`
+}
+
+// WorkspaceSummary describes a herdr-tui native workspace or a herdr-core directory/repo workspace grouping.
+type WorkspaceSummary struct {
+	WorkspaceID      string       `json:"workspace_id"`
+	LocalWorkspaceID string       `json:"local_workspace_id"`
+	SessionID        string       `json:"session_id"`
+	Runtime          string       `json:"runtime"`
+	Name             string       `json:"name"`
+	Cwd              string       `json:"cwd"`
+	RepoRoot         string       `json:"repo_root"`
+	IsLinkedWorktree bool         `json:"is_linked_worktree"`
+	PaneCount        int          `json:"pane_count"`
+	Tabs             []TabSummary `json:"tabs"`
+	ContextRefs      []string     `json:"context_refs"`
 }
 
 // TakeoverState summarizes whether an exclusive step-up writer lease currently locks a pane.
@@ -27,7 +57,11 @@ type TakeoverState struct {
 // PaneSummary is the normative Gul I3 / airlock context pane projection (zero raw PTY output bytes).
 type PaneSummary struct {
 	PaneID         string        `json:"pane_id"`
+	LocalPaneID    string        `json:"local_pane_id"`
+	Runtime        string        `json:"runtime"`
 	SessionID      string        `json:"session_id"`
+	WorkspaceID    string        `json:"workspace_id"`
+	TabID          *string       `json:"tab_id"`
 	PaneGeneration uint64        `json:"pane_generation"`
 	Name           string        `json:"name"`
 	Cwd            string        `json:"cwd"`
@@ -45,7 +79,7 @@ type paneStatusKey struct {
 	generation uint64
 }
 
-// Bridge projects non-invasive herdr-core sessions and scoped panes with OSC 7501 and I5 context_refs metadata.
+// Bridge implements RuntimeBackend for non-invasive herdr-core (hc 0.1.23+) sessions, workspaces, and panes.
 type Bridge struct {
 	Client      Client
 	GitResolver GitRefResolver
@@ -56,7 +90,7 @@ type Bridge struct {
 	oscStates map[paneStatusKey]OSC7501Status
 }
 
-// NewBridge constructs a herdr Bridge with sensible defaults.
+// NewBridge constructs a herdr-core Bridge with sensible defaults.
 func NewBridge(client Client, gitResolver GitRefResolver, realpath RealpathFunc, now func() time.Time) *Bridge {
 	if realpath == nil {
 		realpath = DefaultRealpath
@@ -79,63 +113,187 @@ func NewBridge(client Client, gitResolver GitRefResolver, realpath RealpathFunc,
 	}
 }
 
-// ListSessions returns active herdr-core session metadata with scoped pane counts.
-func (b *Bridge) ListSessions(ctx context.Context, workspaceRoots []string) ([]SessionSummary, error) {
+// RuntimeName returns RuntimeCore ("herdr-core").
+func (b *Bridge) RuntimeName() string {
+	return RuntimeCore
+}
+
+func (b *Bridge) sessionName() string {
+	if sp, ok := b.Client.(SessionNameProvider); ok {
+		if name := sp.SessionName(); IsValidSimpleSegment(name) {
+			return name
+		}
+	}
+	return "default"
+}
+
+func (b *Bridge) canonicalOrCleanPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if resolved, err := b.Realpath(p); err == nil && resolved != "" {
+		return resolved
+	}
+	return filepath.Clean(p)
+}
+
+type coreWorkspaceProjection struct {
+	summary WorkspaceSummary
+}
+
+func (b *Bridge) deriveCoreWorkspace(ctx context.Context, sessionName string, effCwd string) WorkspaceSummary {
+	canonCwd := b.canonicalOrCleanPath(effCwd)
+	gitInfo := resolveGitWorkspaceHelper(ctx, b.GitResolver, effCwd)
+
+	groupPath := canonCwd
+	repoRoot := gitInfo.RepoRoot
+	isLinked := gitInfo.IsLinkedWorktree
+	if gitInfo.TopLevel != "" {
+		groupPath = gitInfo.TopLevel
+		if repoRoot == "" {
+			repoRoot = gitInfo.TopLevel
+		}
+	}
+
+	localWSID := DeriveCoreWorkspaceLocalID(groupPath)
+	sessionID := FormatSessionID(RuntimeCore, sessionName)
+	wsID := FormatWorkspaceID(RuntimeCore, sessionName, localWSID)
+
+	wsName := filepath.Base(groupPath)
+	if wsName == "" || wsName == "." || wsName == "/" {
+		wsName = "default"
+	}
+
+	refs := DeduplicateValidContextRefs(gitInfo.Refs)
+	if refs == nil {
+		refs = []string{}
+	}
+
+	return WorkspaceSummary{
+		WorkspaceID:      wsID,
+		LocalWorkspaceID: localWSID,
+		SessionID:        sessionID,
+		Runtime:          RuntimeCore,
+		Name:             wsName,
+		Cwd:              groupPath,
+		RepoRoot:         repoRoot,
+		IsLinkedWorktree: isLinked,
+		Tabs:             []TabSummary{},
+		ContextRefs:      refs,
+	}
+}
+
+func (b *Bridge) validTerminals(terms []RawTerminal) []RawTerminal {
+	out := make([]RawTerminal, 0, len(terms))
+	for _, term := range terms {
+		if ValidateLocalAddress(term.Address) == nil {
+			out = append(out, term)
+		}
+	}
+	return out
+}
+
+// ListSessions returns active herdr-core session metadata with workspace and pane counts.
+func (b *Bridge) ListSessions(ctx context.Context) ([]SessionSummary, error) {
 	core, err := b.Client.ServerStatus(ctx)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
-	terms, err := b.Client.ListTerminals(ctx)
+	rawTerms, err := b.Client.ListTerminals(ctx)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
-	scopedCount := 0
+	terms := b.validTerminals(rawTerms)
+	sessName := b.sessionName()
+	wsSeen := make(map[string]struct{}, len(terms))
 	for _, term := range terms {
-		if IsTerminalAllowed(term, workspaceRoots, b.Realpath) {
-			scopedCount++
-		}
+		ws := b.deriveCoreWorkspace(ctx, sessName, term.EffectiveCwd())
+		wsSeen[ws.WorkspaceID] = struct{}{}
 	}
 	return []SessionSummary{
 		{
-			SessionID: core.ID,
-			Runtime:   "herdr-core",
-			Version:   core.Version,
-			PID:       core.PID,
-			PaneCount: scopedCount,
+			SessionID:      FormatSessionID(RuntimeCore, sessName),
+			SessionName:    sessName,
+			Runtime:        RuntimeCore,
+			Version:        core.Version,
+			PID:            core.PID,
+			WorkspaceCount: len(wsSeen),
+			PaneCount:      len(terms),
 		},
 	}, nil
 }
 
-// ListPanes returns all allowlisted panes, optionally filtered by context_ref and/or osc7501.state.
-func (b *Bridge) ListPanes(
-	ctx context.Context,
-	workspaceRoots []string,
-	filterContextRef string,
-	filterState string,
-	leaseLookup LeaseLookupFunc,
-) ([]PaneSummary, error) {
+// ListWorkspaces projects herdr-core terminals into canonical core:<session>:ws_<12hex> workspace groupings.
+func (b *Bridge) ListWorkspaces(ctx context.Context, filterSessionID string) ([]WorkspaceSummary, error) {
+	if _, err := b.Client.ServerStatus(ctx); err != nil {
+		return nil, ErrUnavailable
+	}
+	rawTerms, err := b.Client.ListTerminals(ctx)
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	sessName := b.sessionName()
+	sessionID := FormatSessionID(RuntimeCore, sessName)
+	if filterSessionID != "" && filterSessionID != sessionID {
+		return []WorkspaceSummary{}, nil
+	}
+
+	terms := b.validTerminals(rawTerms)
+	order := make([]string, 0, len(terms))
+	byID := make(map[string]*coreWorkspaceProjection, len(terms))
+	for _, term := range terms {
+		ws := b.deriveCoreWorkspace(ctx, sessName, term.EffectiveCwd())
+		if existing, ok := byID[ws.WorkspaceID]; ok {
+			existing.summary.PaneCount++
+		} else {
+			ws.PaneCount = 1
+			cp := ws
+			byID[ws.WorkspaceID] = &coreWorkspaceProjection{summary: cp}
+			order = append(order, ws.WorkspaceID)
+		}
+	}
+
+	out := make([]WorkspaceSummary, 0, len(order))
+	for _, id := range order {
+		out = append(out, byID[id].summary)
+	}
+	return out, nil
+}
+
+// ListPanes returns all herdr-core panes matching filter.
+func (b *Bridge) ListPanes(ctx context.Context, filter PaneFilter, leaseLookup LeaseLookupFunc) ([]PaneSummary, error) {
+	if filter.Runtime != "" && filter.Runtime != RuntimeCore {
+		return []PaneSummary{}, nil
+	}
 	core, err := b.Client.ServerStatus(ctx)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
-	terms, err := b.Client.ListTerminals(ctx)
+	rawTerms, err := b.Client.ListTerminals(ctx)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
 
+	sessName := b.sessionName()
+	sessionID := FormatSessionID(RuntimeCore, sessName)
+	if filter.SessionID != "" && filter.SessionID != sessionID {
+		return []PaneSummary{}, nil
+	}
+
+	terms := b.validTerminals(rawTerms)
 	panes := make([]PaneSummary, 0, len(terms))
 	activeKeys := make(map[paneStatusKey]struct{}, len(terms))
 	for _, term := range terms {
-		if !IsTerminalAllowed(term, workspaceRoots, b.Realpath) {
-			continue
-		}
-		summary := b.projectPane(ctx, core.ID, term, leaseLookup)
+		summary := b.projectPane(ctx, core.ID, sessName, term, leaseLookup)
 		activeKeys[paneStatusKey{paneID: summary.PaneID, generation: summary.PaneGeneration}] = struct{}{}
 
-		if filterState != "" && summary.OSC7501.State != filterState {
+		if filter.WorkspaceID != "" && summary.WorkspaceID != filter.WorkspaceID {
 			continue
 		}
-		if filterContextRef != "" && !slices.Contains(summary.ContextRefs, filterContextRef) {
+		if filter.State != "" && summary.OSC7501.State != filter.State {
+			continue
+		}
+		if filter.ContextRef != "" && !slices.Contains(summary.ContextRefs, filter.ContextRef) {
 			continue
 		}
 		panes = append(panes, summary)
@@ -145,46 +303,52 @@ func (b *Bridge) ListPanes(
 	return panes, nil
 }
 
-// GetPane returns a single allowlisted pane summary or ErrPaneNotFound if absent or out of scope.
-func (b *Bridge) GetPane(
-	ctx context.Context,
-	paneID string,
-	workspaceRoots []string,
-	leaseLookup LeaseLookupFunc,
-) (PaneSummary, error) {
-	if err := ValidatePaneID(paneID); err != nil {
+func (b *Bridge) checkParsedTarget(parsed ParsedPaneID) (string, error) {
+	if parsed.Runtime != RuntimeCore {
+		return "", ErrPaneNotFound
+	}
+	sessName := b.sessionName()
+	if !parsed.LegacyBare && parsed.SessionName != sessName {
+		return "", ErrPaneNotFound
+	}
+	if err := ValidateLocalAddress(parsed.LocalPaneID); err != nil {
+		return "", ErrPaneNotFound
+	}
+	return sessName, nil
+}
+
+// GetPane returns a single herdr-core pane summary by canonical core:<session>:<addr> or unambiguous bare <addr>.
+func (b *Bridge) GetPane(ctx context.Context, parsed ParsedPaneID, leaseLookup LeaseLookupFunc) (PaneSummary, error) {
+	sessName, err := b.checkParsedTarget(parsed)
+	if err != nil {
+		core, stErr := b.Client.ServerStatus(ctx)
+		_ = core
+		if stErr != nil {
+			return PaneSummary{}, ErrUnavailable
+		}
 		return PaneSummary{}, ErrPaneNotFound
 	}
 	core, err := b.Client.ServerStatus(ctx)
 	if err != nil {
 		return PaneSummary{}, ErrUnavailable
 	}
-	term, err := b.Client.GetTerminal(ctx, paneID)
+	term, err := b.Client.GetTerminal(ctx, parsed.LocalPaneID)
 	if err != nil {
-		if err == ErrUnavailable {
+		if errors.Is(err, ErrUnavailable) {
 			return PaneSummary{}, ErrUnavailable
 		}
 		return PaneSummary{}, ErrPaneNotFound
 	}
-	if !IsTerminalAllowed(term, workspaceRoots, b.Realpath) {
-		return PaneSummary{}, ErrPaneNotFound
-	}
-	return b.projectPane(ctx, core.ID, term, leaseLookup), nil
+	return b.projectPane(ctx, core.ID, sessName, term, leaseLookup), nil
 }
 
-// ReadPaneSnapshot returns the allowlisted pane summary and bounded scrollback lines, updating OSC 7501 state if escape sequences appear in the stream.
-func (b *Bridge) ReadPaneSnapshot(
-	ctx context.Context,
-	paneID string,
-	workspaceRoots []string,
-	maxLines int,
-	leaseLookup LeaseLookupFunc,
-) (PaneSummary, []string, error) {
-	summary, err := b.GetPane(ctx, paneID, workspaceRoots, leaseLookup)
+// ReadPaneSnapshot returns the pane summary and bounded scrollback lines, updating OSC 7501 state if escape sequences appear in the stream.
+func (b *Bridge) ReadPaneSnapshot(ctx context.Context, parsed ParsedPaneID, maxLines int, leaseLookup LeaseLookupFunc) (PaneSummary, []string, error) {
+	summary, err := b.GetPane(ctx, parsed, leaseLookup)
 	if err != nil {
 		return PaneSummary{}, nil, err
 	}
-	lines, err := b.Client.ReadScrollback(ctx, paneID, maxLines)
+	lines, err := b.Client.ReadScrollback(ctx, parsed.LocalPaneID, maxLines)
 	if err != nil {
 		return PaneSummary{}, nil, err
 	}
@@ -204,10 +368,134 @@ func (b *Bridge) ReadPaneSnapshot(
 	return summary, lines, nil
 }
 
-func (b *Bridge) projectPane(ctx context.Context, sessionID string, term RawTerminal, leaseLookup LeaseLookupFunc) PaneSummary {
-	gen := ComputePaneGeneration(sessionID, term.Address, term.CreatedMs, term.ProgramStartedMs)
+// SendInput forwards takeover input bytes to the herdr-core terminal.
+func (b *Bridge) SendInput(ctx context.Context, parsed ParsedPaneID, data []byte) error {
+	if _, err := b.checkParsedTarget(parsed); err != nil {
+		return err
+	}
+	return b.Client.SendInput(ctx, parsed.LocalPaneID, data)
+}
+
+// ResizePane forwards resize requests to Client (returning ErrTargetIncompatible on hc 0.1.23+).
+func (b *Bridge) ResizePane(ctx context.Context, parsed ParsedPaneID, cols, rows int) error {
+	if _, err := b.checkParsedTarget(parsed); err != nil {
+		return err
+	}
+	return b.Client.ResizeTerminal(ctx, parsed.LocalPaneID, cols, rows)
+}
+
+// CreatePane validates target anchors and working directory, then spawns a detached background terminal in herdr-core.
+func (b *Bridge) CreatePane(ctx context.Context, params CreatePaneParams) (PaneSummary, error) {
+	core, err := b.Client.ServerStatus(ctx)
+	if err != nil {
+		return PaneSummary{}, ErrUnavailable
+	}
+	sessName := b.sessionName()
+	sessionID := FormatSessionID(RuntimeCore, sessName)
+	if params.SessionID != sessionID {
+		return PaneSummary{}, ErrSessionNotFound
+	}
+
+	mode := params.Mode
+	if mode == "" {
+		mode = "background"
+	}
+	switch mode {
+	case "background":
+	case "split-right", "split-down", "new-tab", "new-workspace":
+		return PaneSummary{}, ErrTargetIncompatible
+	default:
+		return PaneSummary{}, fmt.Errorf("%w: unsupported mode %q", ErrInvalidTarget, mode)
+	}
+
+	if params.Cwd == "" && params.WorkspaceID == "" && params.TargetPaneID == "" {
+		return PaneSummary{}, fmt.Errorf("%w: cwd inheritance requires target_pane_id or workspace_id", ErrInvalidTarget)
+	}
+
+	var anchorCwd string
+	if params.TargetPaneID != "" {
+		parsedTarget, pErr := ParsePaneID(params.TargetPaneID)
+		if pErr != nil || parsedTarget.Runtime != RuntimeCore || (!parsedTarget.LegacyBare && parsedTarget.SessionName != sessName) {
+			return PaneSummary{}, ErrPaneNotFound
+		}
+		targetTerm, tErr := b.Client.GetTerminal(ctx, parsedTarget.LocalPaneID)
+		if tErr != nil {
+			if errors.Is(tErr, ErrUnavailable) {
+				return PaneSummary{}, ErrUnavailable
+			}
+			return PaneSummary{}, ErrPaneNotFound
+		}
+		targetSummary := b.projectPane(ctx, core.ID, sessName, targetTerm, nil)
+		if params.WorkspaceID != "" && targetSummary.WorkspaceID != params.WorkspaceID {
+			return PaneSummary{}, fmt.Errorf("%w: target_pane_id does not belong to workspace_id", ErrInvalidTarget)
+		}
+		anchorCwd = targetSummary.Cwd
+	} else if params.WorkspaceID != "" {
+		wsList, wsErr := b.ListWorkspaces(ctx, sessionID)
+		if wsErr != nil {
+			return PaneSummary{}, wsErr
+		}
+		foundWS := false
+		for _, ws := range wsList {
+			if ws.WorkspaceID == params.WorkspaceID {
+				anchorCwd = ws.Cwd
+				foundWS = true
+				break
+			}
+		}
+		if !foundWS {
+			return PaneSummary{}, ErrWorkspaceNotFound
+		}
+	}
+
+	rawCwd := params.Cwd
+	if rawCwd == "" {
+		rawCwd = anchorCwd
+	}
+	resolvedCwd, dirErr := ValidateExistingCanonicalDir(rawCwd, b.Realpath)
+	if dirErr != nil {
+		return PaneSummary{}, dirErr
+	}
+
+	creator, ok := b.Client.(BackgroundTerminalCreator)
+	if !ok {
+		return PaneSummary{}, ErrTargetIncompatible
+	}
+	created, createErr := creator.CreateTerminal(ctx, resolvedCwd, params.Name, params.Command)
+	if createErr != nil {
+		return PaneSummary{}, createErr
+	}
+	return b.projectPane(ctx, core.ID, sessName, created, nil), nil
+}
+
+// ValidateExistingCanonicalDir verifies rawDir is absolute and resolves via realpath + os.Stat to an existing directory.
+func ValidateExistingCanonicalDir(rawDir string, realpath RealpathFunc) (string, error) {
+	if rawDir == "" || !filepath.IsAbs(rawDir) {
+		return "", fmt.Errorf("%w: working directory %q must be an absolute path", ErrInvalidTarget, rawDir)
+	}
+	if realpath == nil {
+		realpath = DefaultRealpath
+	}
+	resolved, err := realpath(rawDir)
+	if err != nil || resolved == "" || !filepath.IsAbs(resolved) {
+		return "", fmt.Errorf("%w: working directory %q does not exist", ErrInvalidTarget, rawDir)
+	}
+	st, statErr := os.Stat(resolved)
+	if statErr != nil || !st.IsDir() {
+		return "", fmt.Errorf("%w: working directory %q is not an existing directory", ErrInvalidTarget, rawDir)
+	}
+	return resolved, nil
+}
+
+func (b *Bridge) projectPane(ctx context.Context, coreID, sessionName string, term RawTerminal, leaseLookup LeaseLookupFunc) PaneSummary {
+	canonicalPaneID := FormatPaneID(RuntimeCore, sessionName, term.Address)
+	sessionID := FormatSessionID(RuntimeCore, sessionName)
+	effCwd := term.EffectiveCwd()
+	ws := b.deriveCoreWorkspace(ctx, sessionName, effCwd)
+
+	gen := ComputeCorePaneGeneration(coreID, term.Address, term.CreatedMs, term.ProgramStartedMs)
 	now := b.Now()
-	key := paneStatusKey{paneID: term.Address, generation: gen}
+	key := paneStatusKey{paneID: canonicalPaneID, generation: gen}
 
 	var osc OSC7501Status
 	b.mu.Lock()
@@ -235,16 +523,24 @@ func (b *Bridge) projectPane(ctx context.Context, sessionID string, term RawTerm
 
 	var takeover TakeoverState
 	if leaseLookup != nil {
-		takeover = leaseLookup(term.Address, gen)
+		takeover = leaseLookup(canonicalPaneID, gen)
 	}
 
 	refs := ExtractPaneContextRefs(ctx, term, b.GitResolver)
+	if refs == nil {
+		refs = []string{}
+	}
+
 	return PaneSummary{
-		PaneID:         term.Address,
+		PaneID:         canonicalPaneID,
+		LocalPaneID:    term.Address,
+		Runtime:        RuntimeCore,
 		SessionID:      sessionID,
+		WorkspaceID:    ws.WorkspaceID,
+		TabID:          nil,
 		PaneGeneration: gen,
 		Name:           term.Name,
-		Cwd:            term.Cwd,
+		Cwd:            effCwd,
 		Lifecycle:      lifecycle,
 		OSC7501:        osc,
 		ContextRefs:    refs,

@@ -33,7 +33,7 @@ Epic status is independent of child task status. Completing every child task doe
 | EPIC-002 | Implement herdr-core (hc) / herdr session bridge, workspace pane scoping, OSC 7501, and I5 context_refs relay | Completed |
 | EPIC-003 | Implement Gul I1/I3 UDS endpoints, read-only pane.watch, and daemon-side stepup.key HMAC takeover security | Completed |
 | EPIC-004 | Finalize paired use-airlock skill, UDS/fake-hc qualification, and v0.1.0 release readiness | Completed |
-| EPIC-005 | Remove workspace_roots gate, reconcile hc 0.1.23+ runtime compatibility, and introduce canonical multi-runtime pane addressing | Planned |
+| EPIC-005 | Remove workspace_roots gate, reconcile hc 0.1.23+ runtime compatibility, and introduce canonical multi-runtime pane addressing | Completed |
 | EPIC-006 | Implement non-destructive herdr-tui (0.9.5+) multi-session, workspace, tab, and pane adapter | Planned |
 | EPIC-007 | Expose workspaces.list hierarchy discovery and stepup.key-verified user pane.create across herdr-tui and herdr-core | Planned |
 
@@ -119,7 +119,7 @@ Reconcile `skills/use-airlock/` against shipped CLI/daemon envelopes, enroll sys
 
 ## EPIC-005: Remove workspace_roots Gate, Reconcile hc 0.1.23+ Runtime Compatibility, and Introduce Canonical Multi-Runtime Pane Addressing
 
-**Status:** `Planned`
+**Status:** `Completed`
 
 **Target Release:** `v0.2.0`
 
@@ -131,9 +131,9 @@ Keep `airlock` independent of `tether`, remove the redundant `workspace_roots` c
 
 | Task | Title | Summary | Status | Depends On |
 | --- | --- | --- | --- | --- |
-| TASK-012 | Remove `workspace_roots` config and pane-scoping gate across `config`, `herdr`, `uds`, and `cli` | Delete `internal/herdr/scope.go` (`scope_test.go`), remove `WorkspaceRoots` from `config.Config` and `FormatYAML` (gracefully ignoring legacy `workspace_roots` lines when reading pre-existing `v0.1.0` `config.yaml` files), and bridge all `herdr`-managed terminals directly. | Planned | TASK-011 |
-| TASK-013 | Introduce canonical `<runtime>:<session>:...` session, workspace, and pane addressing and `RuntimeRouter` | Implement `internal/herdr/address.go` (`core:<session>:<addr>`, `tui:<session>:<ws>:<pane>`, `128`-char ceiling) and `RuntimeRouter` merging active `herdr-tui` and `herdr-core` backends while remaining compatible with `tether` advisory `GET /api/v1/panes/{pane_id}` lock checks. | Planned | TASK-012 |
-| TASK-014 | Reconcile `herdr-core` (`hc 0.1.23+`) input, `foreground.cwd`, `HC_SESSION`, and unsupported CLI resize handling | Prefer `foreground.cwd` over launch `cwd`, route control/navigation keystrokes through `hc keys` and text lines through `hc send --force` (unblocking `blocked` dialog takeover), remove non-existent `hc resize` CLI invocations from `ExecClient` and `fakehc` (`422 TARGET_INCOMPATIBLE`), and project `cwd`/repo-derived `core:<session>:ws_<hash>` workspaces. | Planned | TASK-013 |
+| TASK-012 | Remove `workspace_roots` config and pane-scoping gate across `config`, `herdr`, `uds`, and `cli` | Delete `internal/herdr/scope.go` (`scope_test.go`), remove `WorkspaceRoots` from `config.Config` and `FormatYAML` (gracefully ignoring legacy `workspace_roots` lines when reading pre-existing `v0.1.0` `config.yaml` files), and bridge all `herdr`-managed terminals directly. | Completed | TASK-011 |
+| TASK-013 | Introduce canonical `<runtime>:<session>:...` session, workspace, and pane addressing and `RuntimeRouter` | Implement `internal/herdr/address.go` (`core:<session>:<addr>`, `tui:<session>:<ws>:<pane>`, `128`-char ceiling) and `RuntimeRouter` merging active `herdr-tui` and `herdr-core` backends while remaining compatible with `tether` advisory `GET /api/v1/panes/{pane_id}` lock checks. | Completed | TASK-012 |
+| TASK-014 | Reconcile `herdr-core` (`hc 0.1.23+`) input, `foreground.cwd`, `HC_SESSION`, and unsupported CLI resize handling | Prefer `foreground.cwd` over launch `cwd`, route control/navigation keystrokes through `hc keys` and text lines through `hc send --force` (unblocking `blocked` dialog takeover), remove non-existent `hc resize` CLI invocations from `ExecClient` and `fakehc` (`422 TARGET_INCOMPATIBLE`), and project `cwd`/repo-derived `core:<session>:ws_<hash>` workspaces. | Completed | TASK-013 |
 
 ## EPIC-006: Implement Non-Destructive herdr-tui (0.9.5+) Multi-Session, Workspace, Tab, and Pane Adapter
 

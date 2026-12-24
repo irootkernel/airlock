@@ -9,7 +9,6 @@ import (
 	"hash/fnv"
 	"os"
 	"os/exec"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -18,14 +17,20 @@ import (
 )
 
 var (
-	// ErrUnavailable indicates herdr-core (hc) is not installed or its local server is not running.
-	ErrUnavailable = errors.New("herdr-core runtime is unavailable")
-	// ErrPaneNotFound indicates the requested pane does not exist or is excluded by Airlock's workspace/agent allowlist.
+	// ErrUnavailable indicates neither herdr-tui nor herdr-core runtime is reachable.
+	ErrUnavailable = errors.New("herdr runtime is unavailable")
+	// ErrPaneNotFound indicates the requested pane does not exist in live herdr sessions.
 	ErrPaneNotFound = errors.New("pane not found")
+	// ErrSessionNotFound indicates the requested session does not exist in live herdr runtimes.
+	ErrSessionNotFound = errors.New("session not found")
+	// ErrWorkspaceNotFound indicates the requested workspace does not exist in the target session.
+	ErrWorkspaceNotFound = errors.New("workspace not found")
+	// ErrTargetIncompatible indicates the requested operation or mode is unsupported on the target runtime/pane (422 TARGET_INCOMPATIBLE).
+	ErrTargetIncompatible = errors.New("operation is incompatible with target runtime or pane")
 	// ErrInvalidPaneID indicates a syntactically invalid pane identifier.
 	ErrInvalidPaneID = errors.New("invalid pane_id")
-
-	paneIDRe = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
+	// ErrInvalidTarget indicates a malformed or mismatched session/workspace/pane creation anchor (400 INVALID_REQUEST).
+	ErrInvalidTarget = errors.New("invalid target or working directory")
 )
 
 // CoreInfo describes a running local herdr-core session from 'hc server status --json'.
@@ -44,6 +49,13 @@ type RawStatus struct {
 	Msg   string `json:"msg,omitempty"`
 }
 
+// RawForeground describes the active foreground process metadata reported by 'hc get <addr> --json'.
+type RawForeground struct {
+	Cwd  string   `json:"cwd,omitempty"`
+	PID  int      `json:"pid,omitempty"`
+	Argv []string `json:"argv,omitempty"`
+}
+
 // RawTerminal represents a terminal entry from 'hc ls --json' or 'hc get <addr> --json'.
 type RawTerminal struct {
 	Address          string            `json:"address"`
@@ -51,6 +63,7 @@ type RawTerminal struct {
 	State            string            `json:"state"`
 	CreatedMs        int64             `json:"created_ms"`
 	Cwd              string            `json:"cwd"`
+	Foreground       *RawForeground    `json:"foreground,omitempty"`
 	Argv             []string          `json:"argv,omitempty"`
 	PID              int               `json:"pid"`
 	ProgramStartedMs int64             `json:"program_started_ms"`
@@ -58,6 +71,14 @@ type RawTerminal struct {
 	Reported         bool              `json:"reported"`
 	Status           *RawStatus        `json:"status"`
 	Labels           map[string]string `json:"labels,omitempty"`
+}
+
+// EffectiveCwd returns foreground.cwd when present and non-empty, falling back to launch cwd.
+func (t RawTerminal) EffectiveCwd() string {
+	if t.Foreground != nil && t.Foreground.Cwd != "" {
+		return t.Foreground.Cwd
+	}
+	return t.Cwd
 }
 
 // Client abstracts non-starting interactions with herdr-core (hc).
@@ -71,19 +92,22 @@ type Client interface {
 	ResizeTerminal(ctx context.Context, address string, cols, rows int) error
 }
 
-// ValidatePaneID checks that paneID is safe to pass as an hc positional address (never starting with '-').
-func ValidatePaneID(paneID string) error {
-	if paneID == "" || strings.HasPrefix(paneID, "-") || !paneIDRe.MatchString(paneID) {
-		return fmt.Errorf("%w: %q", ErrInvalidPaneID, paneID)
-	}
-	return nil
+// BackgroundTerminalCreator is optionally implemented by herdr-core clients supporting 'hc run --bg --outlive-parent --no-parent'.
+type BackgroundTerminalCreator interface {
+	CreateTerminal(ctx context.Context, cwd, name string, command []string) (RawTerminal, error)
 }
 
-// ComputePaneGeneration derives a deterministic 64-bit generation token (>= 1, int64-positive)
-// over coreID, address, createdMs, and programStartedMs so ID reuse or foreground process restarts
-// automatically invalidate prior step-up takeover leases.
-func ComputePaneGeneration(coreID, address string, createdMs, programStartedMs int64) uint64 {
+// SessionNameProvider is optionally implemented by herdr-core clients exposing the active HC_SESSION name.
+type SessionNameProvider interface {
+	SessionName() string
+}
+
+// ComputeCorePaneGeneration derives a deterministic 64-bit generation token (>= 1, int64-positive)
+// for a herdr-core terminal per uds-operations-and-osc7501.md §5.3.
+func ComputeCorePaneGeneration(coreID, address string, createdMs, programStartedMs int64) uint64 {
 	h := fnv.New64a()
+	_, _ = h.Write([]byte("core"))
+	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(coreID))
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(address))
@@ -91,6 +115,25 @@ func ComputePaneGeneration(coreID, address string, createdMs, programStartedMs i
 	_, _ = h.Write([]byte(strconv.FormatInt(createdMs, 10)))
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(strconv.FormatInt(programStartedMs, 10)))
+	return (h.Sum64() & 0x7fffffffffffffff) | 1
+}
+
+// ComputePaneGeneration is an alias for ComputeCorePaneGeneration.
+func ComputePaneGeneration(coreID, address string, createdMs, programStartedMs int64) uint64 {
+	return ComputeCorePaneGeneration(coreID, address, createdMs, programStartedMs)
+}
+
+// ComputeTUIPaneGeneration derives a deterministic 64-bit generation token (>= 1, int64-positive)
+// for a herdr-tui pane per uds-operations-and-osc7501.md §5.2.
+func ComputeTUIPaneGeneration(sessionName, localPaneID, agentSessionKey string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("tui"))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(sessionName))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(localPaneID))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(agentSessionKey))
 	return (h.Sum64() & 0x7fffffffffffffff) | 1
 }
 
@@ -102,7 +145,7 @@ type ExecClient struct {
 	Timeout  time.Duration
 }
 
-// NewExecClient creates a non-starting CLI adapter for herdr-core (hc).
+// NewExecClient creates a non-starting CLI adapter for herdr-core (hc 0.1.23+).
 func NewExecClient(getenv func(string) string, environ func() []string) *ExecClient {
 	if getenv == nil {
 		getenv = os.Getenv
@@ -116,6 +159,16 @@ func NewExecClient(getenv func(string) string, environ func() []string) *ExecCli
 		LookPath: exec.LookPath,
 		Timeout:  3 * time.Second,
 	}
+}
+
+// SessionName returns the active HC_SESSION name when valid, defaulting to "default".
+func (c *ExecClient) SessionName() string {
+	if c.Getenv != nil {
+		if raw := strings.TrimSpace(c.Getenv("HC_SESSION")); IsValidSimpleSegment(raw) {
+			return raw
+		}
+	}
+	return "default"
 }
 
 func (c *ExecClient) resolveBinary() (string, error) {
@@ -135,10 +188,15 @@ func (c *ExecClient) resolveBinary() (string, error) {
 }
 
 func (c *ExecClient) runHC(ctx context.Context, args ...string) ([]byte, error) {
-	// Hard safety guard: never permit lifecycle-mutating hc invocations.
+	// Hard safety guard: never permit destructive or server-starting hc invocations.
 	if len(args) > 0 {
-		if args[0] == "kill" || (args[0] == "server" && len(args) > 1 && args[1] != "status") {
-			return nil, errors.New("forbidden invasive hc command blocked by airlock safety guard")
+		switch args[0] {
+		case "kill", "rm", "resize":
+			return nil, errors.New("forbidden or unsupported hc command blocked by airlock safety guard")
+		case "server":
+			if len(args) > 1 && args[1] != "status" {
+				return nil, errors.New("forbidden invasive hc server command blocked by airlock safety guard")
+			}
 		}
 	}
 
@@ -184,7 +242,7 @@ func (c *ExecClient) ServerStatus(ctx context.Context) (CoreInfo, error) {
 	return resp.Core, nil
 }
 
-// ListTerminals queries 'hc ls --json'.
+// ListTerminals queries 'hc ls --json' and enriches live entries with 'hc get <addr> --json' when foreground metadata is omitted.
 func (c *ExecClient) ListTerminals(ctx context.Context) ([]RawTerminal, error) {
 	out, err := c.runHC(ctx, "ls", "--json")
 	if err != nil {
@@ -194,12 +252,22 @@ func (c *ExecClient) ListTerminals(ctx context.Context) ([]RawTerminal, error) {
 	if err := json.Unmarshal(out, &list); err != nil {
 		return nil, fmt.Errorf("decode hc ls --json: %w", err)
 	}
+	for i := range list {
+		if list[i].Foreground == nil && (list[i].State == "" || list[i].State == "live") && ValidateLocalAddress(list[i].Address) == nil {
+			if detailOut, getErr := c.runHC(ctx, "get", list[i].Address, "--json"); getErr == nil {
+				var detailed RawTerminal
+				if json.Unmarshal(detailOut, &detailed) == nil && detailed.Foreground != nil {
+					list[i].Foreground = detailed.Foreground
+				}
+			}
+		}
+	}
 	return list, nil
 }
 
 // GetTerminal queries 'hc get <address> --json'.
 func (c *ExecClient) GetTerminal(ctx context.Context, address string) (RawTerminal, error) {
-	if err := ValidatePaneID(address); err != nil {
+	if err := ValidateLocalAddress(address); err != nil {
 		return RawTerminal{}, err
 	}
 	if _, err := c.ServerStatus(ctx); err != nil {
@@ -218,7 +286,7 @@ func (c *ExecClient) GetTerminal(ctx context.Context, address string) (RawTermin
 
 // ReadScrollback queries 'hc read <address> --lines <N>'.
 func (c *ExecClient) ReadScrollback(ctx context.Context, address string, lines int) ([]string, error) {
-	if err := ValidatePaneID(address); err != nil {
+	if err := ValidateLocalAddress(address); err != nil {
 		return nil, err
 	}
 	if lines <= 0 {
@@ -242,20 +310,84 @@ func (c *ExecClient) ReadScrollback(ctx context.Context, address string, lines i
 	return rawLines, nil
 }
 
-// SendInput sends PTY bytes to address via 'hc send <address> <data>'.
+// SendInput routes control/navigation/single keys through 'hc keys <addr> <keys...>' and
+// newline-submitted text lines through 'hc send --force <addr> <line>' (unblocking blocked dialogs on hc 0.1.23+).
 func (c *ExecClient) SendInput(ctx context.Context, address string, data []byte) error {
-	if err := ValidatePaneID(address); err != nil {
+	if err := ValidateLocalAddress(address); err != nil {
 		return err
 	}
-	_, err := c.runHC(ctx, "send", address, string(data))
-	return err
+	actions := PlanCoreInputActions(data)
+	for _, act := range actions {
+		if act.IsLine {
+			var args []string
+			if strings.HasPrefix(act.Line, "-") {
+				args = []string{"send", "--force", "--", address, act.Line}
+			} else {
+				args = []string{"send", "--force", address, act.Line}
+			}
+			if _, err := c.runHC(ctx, args...); err != nil {
+				return err
+			}
+			continue
+		}
+		if len(act.Keys) > 0 {
+			args := make([]string, 0, 2+len(act.Keys))
+			args = append(args, "keys", address)
+			args = append(args, act.Keys...)
+			if _, err := c.runHC(ctx, args...); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
-// ResizeTerminal resizes address via 'hc resize <address> --cols <C> --rows <R>'.
-func (c *ExecClient) ResizeTerminal(ctx context.Context, address string, cols, rows int) error {
-	if err := ValidatePaneID(address); err != nil {
+// ResizeTerminal returns ErrTargetIncompatible because hc 0.1.23+ ships no external CLI resize subcommand.
+func (c *ExecClient) ResizeTerminal(_ context.Context, address string, _, _ int) error {
+	if err := ValidateLocalAddress(address); err != nil {
 		return err
 	}
-	_, err := c.runHC(ctx, "resize", address, "--cols", strconv.Itoa(cols), "--rows", strconv.Itoa(rows))
-	return err
+	return ErrTargetIncompatible
+}
+
+// CreateTerminal spawns a detached herdr-core background terminal via 'hc run --json --bg --outlive-parent --no-parent'.
+func (c *ExecClient) CreateTerminal(ctx context.Context, cwd, name string, command []string) (RawTerminal, error) {
+	if _, err := c.ServerStatus(ctx); err != nil {
+		return RawTerminal{}, ErrUnavailable
+	}
+	args := []string{"run", "--json", "--bg", "--outlive-parent", "--no-parent", "--cwd", cwd}
+	if name != "" {
+		args = append(args, "--name", name)
+	}
+	if len(command) > 0 {
+		args = append(args, "--")
+		args = append(args, command...)
+	}
+	out, err := c.runHC(ctx, args...)
+	if err != nil {
+		return RawTerminal{}, err
+	}
+	var direct RawTerminal
+	if err := json.Unmarshal(out, &direct); err == nil && direct.Address != "" {
+		if direct.CreatedMs != 0 {
+			return direct, nil
+		}
+		return c.GetTerminal(ctx, direct.Address)
+	}
+	var wrapped struct {
+		Address  string      `json:"address"`
+		Terminal RawTerminal `json:"terminal"`
+	}
+	if err := json.Unmarshal(out, &wrapped); err == nil {
+		if wrapped.Terminal.Address != "" {
+			if wrapped.Terminal.CreatedMs != 0 {
+				return wrapped.Terminal, nil
+			}
+			return c.GetTerminal(ctx, wrapped.Terminal.Address)
+		}
+		if wrapped.Address != "" {
+			return c.GetTerminal(ctx, wrapped.Address)
+		}
+	}
+	return RawTerminal{}, errors.New("unable to decode created terminal address from hc run --json")
 }

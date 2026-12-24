@@ -20,6 +20,5 @@ var _ = Describe("Airlock configuration defaults and sun_path budget", func() {
 		Expect(cfg.RemoteTerminalEnabled).To(BeFalse())
 		Expect(cfg.ScrollbackLines).To(Equal(500))
 		Expect(cfg.AuditRetentionDays).To(Equal(14))
-		Expect(cfg.WorkspaceRoots).To(BeEmpty())
 	})
 })

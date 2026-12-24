@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -25,6 +26,21 @@ const (
 )
 
 var canonicalContextRefRe = regexp.MustCompile(`^aq:[a-z][a-z0-9]{0,31}:[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,186}$`)
+
+// RealpathFunc resolves a filesystem path to its canonical symlink-free absolute path.
+type RealpathFunc func(path string) (string, error)
+
+// DefaultRealpath resolves symlinks via filepath.EvalSymlinks.
+func DefaultRealpath(path string) (string, error) {
+	if !strings.HasPrefix(path, "/") {
+		return "", os.ErrInvalid
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(resolved), nil
+}
 
 // IsValidContextRef reports whether ref conforms to Gul I5 canonical context_ref grammar (<= 256 ASCII bytes).
 func IsValidContextRef(ref string) bool {
@@ -46,9 +62,24 @@ func FormatGitWorktreeRef(canonicalTopLevel string) string {
 	return "aq:git:worktree:" + hex.EncodeToString(sum[:])
 }
 
+// GitWorkspaceInfo holds resolved Git repository root, checkout root, and I5 context_refs for a directory.
+type GitWorkspaceInfo struct {
+	CommonDir        string
+	TopLevel         string
+	RepoRoot         string
+	IsLinkedWorktree bool
+	Refs             []string
+}
+
 // GitRefResolver resolves aq:git:{repo,worktree} refs for a pane's working directory.
 type GitRefResolver interface {
 	ResolveGitRefs(ctx context.Context, cwd string) []string
+}
+
+// GitWorkspaceResolver optionally provides full Git repo/worktree path metadata alongside aq:git:* refs.
+type GitWorkspaceResolver interface {
+	GitRefResolver
+	ResolveGitWorkspace(ctx context.Context, cwd string) GitWorkspaceInfo
 }
 
 // CachedExecGitRefResolver resolves and caches Git repo and worktree refs per canonical cwd.
@@ -57,7 +88,7 @@ type CachedExecGitRefResolver struct {
 	Environ  func() []string
 
 	mu    sync.Mutex
-	cache map[string][]string
+	cache map[string]GitWorkspaceInfo
 }
 
 // NewCachedExecGitRefResolver returns a thread-safe cached Git project/worktree ref resolver.
@@ -71,25 +102,26 @@ func NewCachedExecGitRefResolver(realpath RealpathFunc, environ func() []string)
 	return &CachedExecGitRefResolver{
 		Realpath: realpath,
 		Environ:  environ,
-		cache:    make(map[string][]string),
+		cache:    make(map[string]GitWorkspaceInfo),
 	}
 }
 
-// ResolveGitRefs queries git rev-parse once per canonical cwd and returns canonical aq:git:{repo,worktree} refs.
-func (r *CachedExecGitRefResolver) ResolveGitRefs(ctx context.Context, cwd string) []string {
+// ResolveGitWorkspace queries git rev-parse once per canonical cwd and returns repo/worktree paths plus aq:git:* refs.
+func (r *CachedExecGitRefResolver) ResolveGitWorkspace(ctx context.Context, cwd string) GitWorkspaceInfo {
 	if cwd == "" {
-		return nil
+		return GitWorkspaceInfo{}
 	}
 	canonCwd, err := r.Realpath(cwd)
 	if err != nil || canonCwd == "" {
-		return nil
+		return GitWorkspaceInfo{}
 	}
 
 	r.mu.Lock()
 	if cached, ok := r.cache[canonCwd]; ok {
-		out := append([]string(nil), cached...)
+		cp := cached
+		cp.Refs = append([]string(nil), cached.Refs...)
 		r.mu.Unlock()
-		return out
+		return cp
 	}
 	r.mu.Unlock()
 
@@ -112,30 +144,62 @@ func (r *CachedExecGitRefResolver) ResolveGitRefs(ctx context.Context, cwd strin
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil {
 		r.mu.Lock()
-		r.cache[canonCwd] = nil
+		r.cache[canonCwd] = GitWorkspaceInfo{}
 		r.mu.Unlock()
-		return nil
+		return GitWorkspaceInfo{}
 	}
 
 	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
-	var refs []string
+	var info GitWorkspaceInfo
 	if len(lines) >= 1 {
 		commonDir := strings.TrimSpace(lines[0])
 		if resolvedCommon, err := r.Realpath(commonDir); err == nil && resolvedCommon != "" {
-			refs = append(refs, FormatGitRepoRef(resolvedCommon))
+			info.CommonDir = resolvedCommon
+			info.Refs = append(info.Refs, FormatGitRepoRef(resolvedCommon))
 		}
 	}
 	if len(lines) >= 2 {
 		topLevel := strings.TrimSpace(lines[1])
 		if resolvedTop, err := r.Realpath(topLevel); err == nil && resolvedTop != "" {
-			refs = append(refs, FormatGitWorktreeRef(resolvedTop))
+			info.TopLevel = resolvedTop
+			info.Refs = append(info.Refs, FormatGitWorktreeRef(resolvedTop))
 		}
+	}
+	if info.CommonDir != "" {
+		if filepath.Base(info.CommonDir) == ".git" {
+			info.RepoRoot = filepath.Dir(info.CommonDir)
+		} else {
+			info.RepoRoot = info.CommonDir
+		}
+	} else if info.TopLevel != "" {
+		info.RepoRoot = info.TopLevel
+	}
+	if info.TopLevel != "" && info.RepoRoot != "" && info.TopLevel != info.RepoRoot {
+		info.IsLinkedWorktree = true
 	}
 
 	r.mu.Lock()
-	r.cache[canonCwd] = refs
+	r.cache[canonCwd] = info
 	r.mu.Unlock()
-	return append([]string(nil), refs...)
+	cp := info
+	cp.Refs = append([]string(nil), info.Refs...)
+	return cp
+}
+
+// ResolveGitRefs queries git rev-parse once per canonical cwd and returns canonical aq:git:{repo,worktree} refs.
+func (r *CachedExecGitRefResolver) ResolveGitRefs(ctx context.Context, cwd string) []string {
+	return r.ResolveGitWorkspace(ctx, cwd).Refs
+}
+
+func resolveGitWorkspaceHelper(ctx context.Context, resolver GitRefResolver, cwd string) GitWorkspaceInfo {
+	if resolver == nil || cwd == "" {
+		return GitWorkspaceInfo{}
+	}
+	if wsRes, ok := resolver.(GitWorkspaceResolver); ok {
+		return wsRes.ResolveGitWorkspace(ctx, cwd)
+	}
+	refs := resolver.ResolveGitRefs(ctx, cwd)
+	return GitWorkspaceInfo{Refs: refs}
 }
 
 // ParseAquariumContextEnv extracts up to 16 valid deduplicated aq:* refs from AQUARIUM_CONTEXT JSON or comma-separated strings.
@@ -181,11 +245,12 @@ func DeduplicateValidContextRefs(candidates []string) []string {
 	return out
 }
 
-// ExtractPaneContextRefs projects observation-only I5 context_refs for a scoped terminal.
+// ExtractPaneContextRefs projects observation-only I5 context_refs for a herdr-core terminal using its effective working directory.
 func ExtractPaneContextRefs(ctx context.Context, term RawTerminal, gitResolver GitRefResolver) []string {
 	var raw []string
-	if gitResolver != nil && term.Cwd != "" {
-		raw = append(raw, gitResolver.ResolveGitRefs(ctx, term.Cwd)...)
+	effCwd := term.EffectiveCwd()
+	if gitResolver != nil && effCwd != "" {
+		raw = append(raw, gitResolver.ResolveGitRefs(ctx, effCwd)...)
 	}
 	if len(term.Labels) > 0 {
 		keys := make([]string, 0, len(term.Labels))
@@ -206,4 +271,15 @@ func ExtractPaneContextRefs(ctx context.Context, term RawTerminal, gitResolver G
 		}
 	}
 	return DeduplicateValidContextRefs(raw)
+}
+
+func splitCandidateRefs(raw string) []string {
+	return strings.FieldsFunc(raw, func(r rune) bool {
+		switch r {
+		case ',', ' ', '\t', '\n', '\r', '"', '[', ']', '{', '}':
+			return true
+		default:
+			return false
+		}
+	})
 }

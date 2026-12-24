@@ -30,8 +30,7 @@ func runContext(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
 	if err := config.ValidateSocketPathBudget(paths.SocketPath); err != nil {
 		return writeUsageError(stdout, stderr, pf.jsonOut, err.Error())
 	}
-	cfg, _, cfgErr := config.LoadEffective(paths)
-	if cfgErr != nil {
+	if _, _, cfgErr := config.LoadEffective(paths); cfgErr != nil {
 		if errors.Is(cfgErr, config.ErrInvalidConfig) || errors.Is(cfgErr, config.ErrUnsafeStatePath) {
 			return writeUsageError(stdout, stderr, pf.jsonOut, cfgErr.Error())
 		}
@@ -53,7 +52,7 @@ func runContext(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
 		queriedDaemon  = false
 	)
 
-	if opts.HerdrBridge == nil && serviceState == "running" {
+	if opts.HerdrRouter == nil && opts.HerdrBridge == nil && serviceState == "running" {
 		if daemonPanes, avail, ok := fetchPanesFromRunningDaemon(paths.SocketPath); ok {
 			panes = daemonPanes
 			herdrAvailable = avail
@@ -62,19 +61,23 @@ func runContext(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
 	}
 
 	if !queriedDaemon {
-		bridge := opts.HerdrBridge
-		if bridge == nil {
-			bridge = herdr.NewBridge(
-				herdr.NewExecClient(opts.Getenv, opts.Environ),
-				herdr.NewCachedExecGitRefResolver(nil, opts.Environ),
-				nil,
-				opts.Now,
-			)
+		router := opts.HerdrRouter
+		if router == nil {
+			bridge := opts.HerdrBridge
+			if bridge == nil {
+				bridge = herdr.NewBridge(
+					herdr.NewExecClient(opts.Getenv, opts.Environ),
+					herdr.NewCachedExecGitRefResolver(nil, opts.Environ),
+					nil,
+					opts.Now,
+				)
+			}
+			router = herdr.NewRuntimeRouter(nil, bridge)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 
-		listed, listErr := bridge.ListPanes(ctx, cfg.WorkspaceRoots, "", "", nil)
+		listed, listErr := router.ListPanes(ctx, herdr.PaneFilter{}, nil)
 		if listErr != nil {
 			if errors.Is(listErr, herdr.ErrUnavailable) {
 				herdrAvailable = false

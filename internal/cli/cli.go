@@ -34,6 +34,7 @@ type Options struct {
 	LookPath      func(string) (string, error)
 	ProbeDaemon   func(socketPath string) DaemonProbeResult
 	BuildUDS      daemon.HandlerBuilder
+	HerdrRouter   *herdr.RuntimeRouter
 	HerdrBridge   *herdr.Bridge
 	Now           func() time.Time
 	DaemonContext context.Context
@@ -96,7 +97,7 @@ func RunWithOptions(args []string, stdout, stderr io.Writer, opts Options) int {
 		opts.DaemonContext = context.Background()
 	}
 	if opts.BuildUDS == nil {
-		opts.BuildUDS = uds.NewDaemonHandlerBuilder(Version, opts.Getenv, opts.Environ, nil, opts.HerdrBridge)
+		opts.BuildUDS = uds.NewDaemonRouterHandlerBuilder(Version, opts.Getenv, opts.Environ, nil, opts.HerdrRouter, opts.HerdrBridge)
 	}
 
 	wantJSONErr := rawArgsWantJSON(args)

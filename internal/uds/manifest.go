@@ -42,6 +42,7 @@ func (s *Server) handleDescribe(w http.ResponseWriter, r *http.Request) {
 		"required_headers": []string{},
 		"capabilities": []string{
 			"terminal-bridge",
+			"herdr-dual-runtime",
 			"osc-7501",
 			"context-refs",
 		},
@@ -167,6 +168,9 @@ func (s *Server) handleOperations(w http.ResponseWriter, r *http.Request) {
 		"errors": []map[string]any{
 			{"code": "HERDR_UNAVAILABLE", "http_status": 503, "action_class": "unavailable", "retryable": false},
 			{"code": "PANE_NOT_FOUND", "http_status": 404, "action_class": "target_missing", "retryable": false},
+			{"code": "SESSION_NOT_FOUND", "http_status": 404, "action_class": "target_missing", "retryable": false},
+			{"code": "WORKSPACE_NOT_FOUND", "http_status": 404, "action_class": "target_missing", "retryable": false},
+			{"code": "TARGET_INCOMPATIBLE", "http_status": 422, "action_class": "target_incompatible", "retryable": false},
 			{"code": "PANE_GENERATION_MISMATCH", "http_status": 409, "action_class": "refresh", "retryable": false},
 			{"code": "TAKEOVER_LOCKED", "http_status": 409, "action_class": "denied", "retryable": false},
 			{"code": "STEPUP_REQUIRED", "http_status": 403, "action_class": "denied", "retryable": false},

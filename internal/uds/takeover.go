@@ -149,12 +149,7 @@ func (a *SecurityTakeoverAdapter) HandleInput(
 	}
 
 	if sendErr := sendFn(decoded); sendErr != nil {
-		return nil, &APIError{
-			HTTPStatus: http.StatusServiceUnavailable,
-			Code:       "HERDR_UNAVAILABLE",
-			Message:    "failed to relay input to herdr-core pane",
-			Retryable:  false,
-		}
+		return nil, mapHerdrError(sendErr)
 	}
 	_ = a.Manager.RecordInputRelayed(lease, len(decoded))
 	return map[string]any{
@@ -208,12 +203,7 @@ func (a *SecurityTakeoverAdapter) HandleResize(
 	}
 
 	if rszErr := resizeFn(*req.Cols, *req.Rows); rszErr != nil {
-		return nil, &APIError{
-			HTTPStatus: http.StatusServiceUnavailable,
-			Code:       "HERDR_UNAVAILABLE",
-			Message:    "failed to relay resize to herdr-core pane",
-			Retryable:  false,
-		}
+		return nil, mapHerdrError(rszErr)
 	}
 	_ = a.Manager.RecordResizeRelayed(lease, *req.Cols, *req.Rows)
 	return map[string]any{
@@ -294,6 +284,18 @@ func NewDaemonHandlerBuilder(
 	clock security.Clock,
 	bridge *herdr.Bridge,
 ) daemon.HandlerBuilder {
+	return NewDaemonRouterHandlerBuilder(toolVersion, getenv, environ, clock, nil, bridge)
+}
+
+// NewDaemonRouterHandlerBuilder wires a dual-runtime RuntimeRouter into daemon.RunForeground.
+func NewDaemonRouterHandlerBuilder(
+	toolVersion string,
+	getenv func(string) string,
+	environ func() []string,
+	clock security.Clock,
+	router *herdr.RuntimeRouter,
+	bridge *herdr.Bridge,
+) daemon.HandlerBuilder {
 	return func(paths config.Paths, instanceID string, stepupKey []byte, cfg config.Config) (http.Handler, io.Closer, error) {
 		if clock == nil {
 			clock = security.RealClock{}
@@ -318,14 +320,19 @@ func NewDaemonHandlerBuilder(
 			})
 		})
 
-		b := bridge
-		if b == nil {
-			b = herdr.NewBridge(
-				herdr.NewExecClient(getenv, environ),
-				herdr.NewCachedExecGitRefResolver(nil, environ),
-				nil,
-				clock.Now,
-			)
+		rt := router
+		if rt == nil {
+			b := bridge
+			if b == nil {
+				gitRes := herdr.NewCachedExecGitRefResolver(nil, environ)
+				b = herdr.NewBridge(
+					herdr.NewExecClient(getenv, environ),
+					gitRes,
+					nil,
+					clock.Now,
+				)
+			}
+			rt = herdr.NewRuntimeRouter(nil, b)
 		}
 
 		srv := NewServer(ServerOptions{
@@ -333,7 +340,7 @@ func NewDaemonHandlerBuilder(
 			InstanceID:    instanceID,
 			Paths:         paths,
 			InitialConfig: cfg,
-			Bridge:        b,
+			Router:        rt,
 			Takeover:      &SecurityTakeoverAdapter{Manager: manager},
 			WatchHub:      hub,
 			Now:           clock.Now,

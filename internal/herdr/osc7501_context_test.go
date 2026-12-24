@@ -3,6 +3,7 @@ package herdr_test
 import (
 	"context"
 	"strings"
+	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -11,11 +12,24 @@ import (
 	"airlock/internal/herdr"
 )
 
+func TestHerdrGinkgoSuite(t *testing.T) {
+	RegisterFailHandler(Fail)
+	RunSpecs(t, "Internal Herdr Bridge & Addressing Suite")
+}
+
 type fakeHerdrClient struct {
-	core       herdr.CoreInfo
-	running    bool
-	terminals  []herdr.RawTerminal
-	scrollback map[string][]string
+	core        herdr.CoreInfo
+	sessionName string
+	running     bool
+	terminals   []herdr.RawTerminal
+	scrollback  map[string][]string
+}
+
+func (f *fakeHerdrClient) SessionName() string {
+	if f.sessionName != "" {
+		return f.sessionName
+	}
+	return "default"
 }
 
 func (f *fakeHerdrClient) ServerStatus(context.Context) (herdr.CoreInfo, error) {
@@ -60,18 +74,82 @@ func (f *fakeHerdrClient) SendInput(context.Context, string, []byte) error {
 }
 
 func (f *fakeHerdrClient) ResizeTerminal(context.Context, string, int, int) error {
-	return nil
+	return herdr.ErrTargetIncompatible
 }
 
 type staticGitResolver struct {
-	refs map[string][]string
+	info map[string]herdr.GitWorkspaceInfo
 }
 
 func (s staticGitResolver) ResolveGitRefs(_ context.Context, cwd string) []string {
-	return s.refs[cwd]
+	return s.info[cwd].Refs
 }
 
-var _ = Describe("OSC 7501 state machine and Gul §7.3 I5 context_refs vectors", func() {
+func (s staticGitResolver) ResolveGitWorkspace(_ context.Context, cwd string) herdr.GitWorkspaceInfo {
+	return s.info[cwd]
+}
+
+var _ = Describe("Canonical tui:/core: addressing, hc 0.1.23+ input/cwd reconciliation, and OSC 7501 / I5 relay", func() {
+	It("parses canonical tui:/core: identifiers within 128 chars, preserves legacy bare lookup, and rejects unsafe or overlong IDs", func() {
+		pTUI, err := herdr.ParsePaneID("tui:rk-aquarium:w1:p1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pTUI.Runtime).To(Equal(herdr.RuntimeTUI))
+		Expect(pTUI.SessionName).To(Equal("rk-aquarium"))
+		Expect(pTUI.LocalPaneID).To(Equal("w1:p1"))
+		Expect(pTUI.LegacyBare).To(BeFalse())
+
+		pCore, err := herdr.ParsePaneID("core:default:t3")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pCore.Runtime).To(Equal(herdr.RuntimeCore))
+		Expect(pCore.SessionName).To(Equal("default"))
+		Expect(pCore.LocalPaneID).To(Equal("t3"))
+		Expect(pCore.LegacyBare).To(BeFalse())
+
+		pBare, err := herdr.ParsePaneID("t3")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pBare.Runtime).To(Equal(herdr.RuntimeCore))
+		Expect(pBare.LocalPaneID).To(Equal("t3"))
+		Expect(pBare.LegacyBare).To(BeTrue())
+
+		rt, sess, ws, err := herdr.ParseWorkspaceID("tui:rk-product:w2")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rt).To(Equal(herdr.RuntimeTUI))
+		Expect(sess).To(Equal("rk-product"))
+		Expect(ws).To(Equal("w2"))
+
+		for _, bad := range []string{
+			"",
+			"-flag",
+			"tui:-bad:w1:p1",
+			"tui:rk-aquarium:-p1",
+			"core:default:w1:p1",
+			"unknown:default:t3",
+			"tui:rk-aquarium/escape:w1:p1",
+			"tui:rk-aquarium:" + strings.Repeat("p", 120),
+		} {
+			_, badErr := herdr.ParsePaneID(bad)
+			Expect(badErr).To(HaveOccurred(), "expected rejection for %q", bad)
+		}
+	})
+
+	It("routes hc 0.1.23+ newline-terminated text lines to hc send --force and control/navigation/single keys to hc keys", func() {
+		Expect(herdr.PlanCoreInputActions([]byte("y\n"))).To(Equal([]herdr.CoreInputAction{
+			{IsLine: true, Line: "y"},
+		}))
+		Expect(herdr.PlanCoreInputActions([]byte("yes --approve-tool\r\n"))).To(Equal([]herdr.CoreInputAction{
+			{IsLine: true, Line: "yes --approve-tool"},
+		}))
+		Expect(herdr.PlanCoreInputActions([]byte("\x03"))).To(Equal([]herdr.CoreInputAction{
+			{Keys: []string{"ctrl+c"}},
+		}))
+		Expect(herdr.PlanCoreInputActions([]byte("\x1b[B\r"))).To(Equal([]herdr.CoreInputAction{
+			{Keys: []string{"down", "enter"}},
+		}))
+		Expect(herdr.PlanCoreInputActions([]byte("y"))).To(Equal([]herdr.CoreInputAction{
+			{Keys: []string{"y"}},
+		}))
+	})
+
 	It("matches the 2 official Gul Rev 1.7.0 §7.3 SHA-256 Git project-ref vectors", func() {
 		repoRef := herdr.FormatGitRepoRef("/Users/example/src/project/.git")
 		Expect(repoRef).To(Equal("aq:git:repo:def1d916fe498a7319bc673ab7ab69b8e31e6404cdaa56222bd5ea613a920ac4"))
@@ -110,20 +188,19 @@ var _ = Describe("OSC 7501 state machine and Gul §7.3 I5 context_refs vectors",
 		Expect(normClear.Msg).To(BeEmpty())
 	})
 
-	It("projects scoped panes with observation-only OSC 7501 and I5 refs without granting visibility to unscoped panes emitting OSC 7501", func() {
+	It("bridges all herdr-core panes without workspace_roots, prefers foreground.cwd, groups core:default:ws_<12hex> workspaces, and supports tether advisory bare/canonical lookups", func() {
 		fixedNow := time.Date(2026, 12, 23, 2, 0, 0, 0, time.UTC)
 		client := &fakeHerdrClient{
 			running: true,
-			core:    herdr.CoreInfo{ID: "core_default", PID: 12345, Version: "0.1.22"},
+			core:    herdr.CoreInfo{ID: "core_default", PID: 12345, Version: "0.1.23"},
 			terminals: []herdr.RawTerminal{
 				{
 					Address:          "t1",
-					Name:             "unscoped-personal-shell",
+					Name:             "shell-1",
 					State:            "live",
 					CreatedMs:        1798000000000,
 					ProgramStartedMs: 1798000000100,
-					Cwd:              "/Users/example/personal",
-					Status:           &herdr.RawStatus{State: "blocked", App: "claude", Msg: "spoofed"},
+					Cwd:              "/Users/example/scratch",
 				},
 				{
 					Address:          "t3",
@@ -131,11 +208,11 @@ var _ = Describe("OSC 7501 state machine and Gul §7.3 I5 context_refs vectors",
 					State:            "live",
 					CreatedMs:        1798000000000,
 					ProgramStartedMs: 1798000000500,
-					Cwd:              "/Users/example/src/project",
+					Cwd:              "/Users/example/old-launch-dir",
+					Foreground:       &herdr.RawForeground{Cwd: "/Users/example/src/project"},
 					Status:           &herdr.RawStatus{State: "blocked", Kind: "permission", App: "claude", Msg: "awaiting approval"},
 					Labels: map[string]string{
-						"subagent_pane": "1",
-						"aq_context":    "aq:aquarium:epic:EPIC-003,BAD_REF_DROPPED",
+						"aq_context": "aq:aquarium:epic:EPIC-005,BAD_REF_DROPPED",
 					},
 				},
 			},
@@ -145,37 +222,69 @@ var _ = Describe("OSC 7501 state machine and Gul §7.3 I5 context_refs vectors",
 		}
 
 		gitRes := staticGitResolver{
-			refs: map[string][]string{
+			info: map[string]herdr.GitWorkspaceInfo{
 				"/Users/example/src/project": {
-					herdr.FormatGitRepoRef("/Users/example/src/project/.git"),
-					herdr.FormatGitWorktreeRef("/Users/example/src/project"),
+					CommonDir: "/Users/example/src/project/.git",
+					TopLevel:  "/Users/example/src/project",
+					RepoRoot:  "/Users/example/src/project",
+					Refs: []string{
+						herdr.FormatGitRepoRef("/Users/example/src/project/.git"),
+						herdr.FormatGitWorktreeRef("/Users/example/src/project"),
+					},
 				},
 			},
 		}
 		identityRealpath := func(p string) (string, error) { return p, nil }
 		bridge := herdr.NewBridge(client, gitRes, identityRealpath, func() time.Time { return fixedNow })
+		router := herdr.NewRuntimeRouter(nil, bridge)
 
-		sessions, err := bridge.ListSessions(context.Background(), []string{"/Users/example/src/project"})
+		sessions, err := router.ListSessions(context.Background(), "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(sessions).To(HaveLen(1))
-		Expect(sessions[0].PaneCount).To(Equal(1))
+		Expect(sessions[0].SessionID).To(Equal("core:default"))
+		Expect(sessions[0].SessionName).To(Equal("default"))
+		Expect(sessions[0].WorkspaceCount).To(Equal(2))
+		Expect(sessions[0].PaneCount).To(Equal(2))
 
-		panes, err := bridge.ListPanes(context.Background(), []string{"/Users/example/src/project"}, "aq:aquarium:epic:EPIC-003", "blocked", nil)
+		workspaces, err := router.ListWorkspaces(context.Background(), herdr.WorkspaceFilter{})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(panes).To(HaveLen(1))
-		Expect(panes[0].PaneID).To(Equal("t3"))
-		Expect(panes[0].ContextRefs).To(Equal([]string{
+		Expect(workspaces).To(HaveLen(2))
+		Expect(workspaces[1].WorkspaceID).To(HavePrefix("core:default:ws_"))
+		Expect(workspaces[1].RepoRoot).To(Equal("/Users/example/src/project"))
+
+		// Both t1 (even outside Git) and t3 (using foreground.cwd) are bridged natively.
+		allPanes, err := router.ListPanes(context.Background(), herdr.PaneFilter{}, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(allPanes).To(HaveLen(2))
+
+		filtered, err := router.ListPanes(context.Background(), herdr.PaneFilter{
+			ContextRef: "aq:aquarium:epic:EPIC-005",
+			State:      "blocked",
+		}, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(filtered).To(HaveLen(1))
+		Expect(filtered[0].PaneID).To(Equal("core:default:t3"))
+		Expect(filtered[0].LocalPaneID).To(Equal("t3"))
+		Expect(filtered[0].Cwd).To(Equal("/Users/example/src/project"))
+		Expect(filtered[0].ContextRefs).To(Equal([]string{
 			"aq:git:repo:def1d916fe498a7319bc673ab7ab69b8e31e6404cdaa56222bd5ea613a920ac4",
 			"aq:git:worktree:af0505fdc612ecfe26f0a012a3955d641b8851a8f20eec2173e04537937331b1",
-			"aq:aquarium:epic:EPIC-003",
+			"aq:aquarium:epic:EPIC-005",
 		}))
 
-		// Unscoped t1 must return ErrPaneNotFound despite having OSC 7501 status metadata.
-		_, err = bridge.GetPane(context.Background(), "t1", []string{"/Users/example/src/project"}, nil)
-		Expect(err).To(MatchError(herdr.ErrPaneNotFound))
+		// Both canonical core:default:t3 and legacy bare t3 resolve identically on read lookup (tether advisory check).
+		byCanon, err := router.GetPane(context.Background(), "core:default:t3", nil)
+		Expect(err).NotTo(HaveOccurred())
+		byBare, err := router.GetPane(context.Background(), "t3", nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(byBare.PaneID).To(Equal("core:default:t3"))
+		Expect(byBare.PaneGeneration).To(Equal(byCanon.PaneGeneration))
+
+		// Unsupported CLI resize on core:* returns ErrTargetIncompatible.
+		Expect(router.ResizePane(context.Background(), "core:default:t3", 120, 40)).To(MatchError(herdr.ErrTargetIncompatible))
 
 		// Reading snapshot updates OSC 7501 state when escape sequences appear in scrollback.
-		snap, lines, err := bridge.ReadPaneSnapshot(context.Background(), "t3", []string{"/Users/example/src/project"}, 50, nil)
+		snap, lines, err := router.ReadPaneSnapshot(context.Background(), "core:default:t3", 50, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(lines).To(HaveLen(2))
 		Expect(snap.OSC7501.State).To(Equal("done"))

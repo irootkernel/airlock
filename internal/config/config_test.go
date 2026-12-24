@@ -63,7 +63,8 @@ func TestResolvePathsPrecedenceAndBudget(t *testing.T) {
 func TestStrictFlatYAMLParser(t *testing.T) {
 	t.Parallel()
 
-	valid := strings.Join([]string{
+	// Legacy v0.1.0 workspace_roots is silently ignored on read while the 3 supported keys load cleanly.
+	validWithLegacy := strings.Join([]string{
 		"# comment line",
 		"",
 		"scrollback_lines: 1200",
@@ -73,15 +74,17 @@ func TestStrictFlatYAMLParser(t *testing.T) {
 		"",
 	}, "\r\n")
 
-	cfg, err := config.ParseConfigYAML([]byte(valid))
+	cfg, err := config.ParseConfigYAML([]byte(validWithLegacy))
 	if err != nil {
 		t.Fatalf("unexpected parse error: %v", err)
 	}
 	if cfg.ScrollbackLines != 1200 || !cfg.RemoteTerminalEnabled || cfg.AuditRetentionDays != 30 {
 		t.Fatalf("unexpected parsed config: %#v", cfg)
 	}
-	if len(cfg.WorkspaceRoots) != 2 || cfg.WorkspaceRoots[0] != "/Users/example/src/a" || cfg.WorkspaceRoots[1] != "/Users/example/src/b" {
-		t.Fatalf("unexpected workspace_roots: %#v", cfg.WorkspaceRoots)
+
+	rendered := config.FormatYAML(config.DefaultConfig())
+	if strings.Contains(rendered, "workspace_roots") {
+		t.Fatalf("FormatYAML must omit legacy workspace_roots key: %q", rendered)
 	}
 
 	badInputs := []struct {
@@ -92,13 +95,11 @@ func TestStrictFlatYAMLParser(t *testing.T) {
 		{"stray-cr", "scrollback_lines: 500\r\r\n"},
 		{"duplicate-key", "scrollback_lines: 500\nscrollback_lines: 600\n"},
 		{"inline-comment-unquoted", "scrollback_lines: 500 # trailing\n"},
-		{"flow-list", "workspace_roots: [/Users/a]\n"},
-		{"inner-single-quote", "workspace_roots: '/Users/a'b'\n"},
-		{"bad-escape", `workspace_roots: "/Users/\x"` + "\n"},
+		{"flow-list", "scrollback_lines: [500]\n"},
+		{"inner-single-quote", "audit_retention_days: '14'5'\n"},
+		{"bad-escape", `scrollback_lines: "\x"` + "\n"},
 		{"out-of-range-scrollback", "scrollback_lines: 32\n"},
 		{"out-of-range-retention", "audit_retention_days: 0\n"},
-		{"relative-workspace", `workspace_roots: "relative/dir"` + "\n"},
-		{"dotdot-workspace", `workspace_roots: "/Users/a/../b"` + "\n"},
 		{"unknown-key", "mystery_flag: true\n"},
 	}
 

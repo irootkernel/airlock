@@ -66,8 +66,7 @@ var _ = Describe("Local UDS daemon lifecycle, Gul I1/I3 bridge, multi-client rac
 		}
 	})
 
-	It("serves Gul I1/I3 over 0600 UDS, enforces 16-way single-writer takeover exclusivity, strips AQUARIUM_CONTEXT on hc send, revokes on expiry, and leaves fakehc alive", func() {
-		// Launch a background fakehc sleeper simulating a live herdr-core server process.
+	It("serves Gul I1/I3 over 0600 UDS without workspace_roots, prefers foreground.cwd, enforces 16-way single-writer takeover, routes hc send --force & hc keys, returns 422 on core resize, and leaves fakehc alive", func() {
 		hcProc := exec.Command(fakeHCBin, "__hold_alive__")
 		Expect(hcProc.Start()).To(Succeed())
 		DeferCleanup(func() {
@@ -77,43 +76,46 @@ var _ = Describe("Local UDS daemon lifecycle, Gul I1/I3 bridge, multi-client rac
 			}
 		})
 
-		workspaceDir := filepath.Join(shortRoot, "ws")
-		unscopedDir := filepath.Join(shortRoot, "personal")
-		Expect(os.MkdirAll(workspaceDir, 0o700)).To(Succeed())
-		Expect(os.MkdirAll(unscopedDir, 0o700)).To(Succeed())
+		launchDir := filepath.Join(shortRoot, "launch")
+		activeDir := filepath.Join(shortRoot, "active")
+		scratchDir := filepath.Join(shortRoot, "scratch")
+		Expect(os.MkdirAll(launchDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(activeDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(scratchDir, 0o700)).To(Succeed())
 
-		// Write config.yaml registering workspaceDir.
+		// Write 3-key config.yaml (zero workspace_roots).
 		Expect(config.InitConfig(paths)).To(Succeed())
-		cfgBody := fmt.Sprintf("scrollback_lines: 200\nremote_terminal_enabled: false\nworkspace_roots: %q\naudit_retention_days: 14\n", workspaceDir)
+		cfgBody := "scrollback_lines: 200\nremote_terminal_enabled: false\naudit_retention_days: 14\n"
 		Expect(os.WriteFile(paths.ConfigFile, []byte(cfgBody), 0o600)).To(Succeed())
 
-		// Prepare fakehc state file with 1 unscoped personal shell (t1) and 1 allowlisted blocked worker pane (t3).
+		// Prepare fakehc state file with 2 herdr-managed terminals (t1 in scratchDir and blocked worker t3 whose foreground.cwd moved to activeDir).
 		stateFile := filepath.Join(shortRoot, "fakehc-state.json")
 		initialState := map[string]any{
 			"running":  true,
 			"core_id":  "core_int",
 			"core_pid": hcProc.Process.Pid,
-			"version":  "0.1.22",
+			"version":  "0.1.23",
 			"panes": []map[string]any{
 				{
 					"address":            "t1",
-					"name":               "personal-zsh",
+					"name":               "scratch-zsh",
 					"state":              "live",
 					"created_ms":         1798000000000,
-					"cwd":                unscopedDir,
+					"cwd":                scratchDir,
 					"pid":                2001,
 					"program_started_ms": 1798000000100,
 					"turn":               1,
 					"reported":           false,
 					"status":             nil,
-					"scrollback":         []string{"secret personal shell"},
+					"scrollback":         []string{"scratch shell"},
 				},
 				{
 					"address":            "t3",
 					"name":               "worker-1",
 					"state":              "live",
 					"created_ms":         1798000000000,
-					"cwd":                workspaceDir,
+					"cwd":                launchDir,
+					"foreground":         map[string]any{"cwd": activeDir, "pid": 2010},
 					"pid":                2003,
 					"program_started_ms": 1798000000500,
 					"turn":               3,
@@ -126,7 +128,7 @@ var _ = Describe("Local UDS daemon lifecycle, Gul I1/I3 bridge, multi-client rac
 					},
 					"labels": map[string]string{
 						"subagent_pane": "1",
-						"aq_context":    "aq:aquarium:epic:EPIC-003",
+						"aq_context":    "aq:aquarium:epic:EPIC-005",
 					},
 					"scrollback": []string{"step 1", "allow tool? [y/n]"},
 				},
@@ -173,7 +175,6 @@ var _ = Describe("Local UDS daemon lifecycle, Gul I1/I3 bridge, multi-client rac
 			return rep.ServiceState
 		}, 3*time.Second, 20*time.Millisecond).Should(Equal("running"))
 
-		// Verify 0700 directory modes and 0600 socket & stepup.key modes.
 		sockInfo, err := os.Lstat(paths.SocketPath)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(sockInfo.Mode().Perm()).To(Equal(os.FileMode(0o600)))
@@ -181,20 +182,19 @@ var _ = Describe("Local UDS daemon lifecycle, Gul I1/I3 bridge, multi-client rac
 		stepupKey, err := security.ReadStepupKey(paths.StepupKeyPath)
 		Expect(err).NotTo(HaveOccurred())
 
-		// Second foreground instance must refuse due to flock exclusivity.
 		dupCtx, dupCancel := context.WithCancel(context.Background())
 		defer dupCancel()
 		Expect(daemon.RunForeground(dupCtx, paths, "0.1.0", builder)).To(MatchError(daemon.ErrAlreadyRunning))
 
 		client := newUDSHTTPClient(paths.SocketPath)
 
-		// 1. Unscoped personal shell t1 must return 404 PANE_NOT_FOUND.
-		respUnscoped, err := client.Get("http://localhost/api/v1/panes/t1")
+		// 1. Both herdr-managed terminals (core:default:t1 and core:default:t3) are bridged without workspace_roots, and legacy bare /panes/t1 resolves cleanly.
+		respBareT1, err := client.Get("http://localhost/api/v1/panes/t1")
 		Expect(err).NotTo(HaveOccurred())
-		_ = respUnscoped.Body.Close()
-		Expect(respUnscoped.StatusCode).To(Equal(http.StatusNotFound))
+		_ = respBareT1.Body.Close()
+		Expect(respBareT1.StatusCode).To(Equal(http.StatusOK))
 
-		// 2. Allowlisted pane t3 is visible on panes.list with OSC 7501 blocked state.
+		// 2. Blocked worker pane core:default:t3 reflects foreground.cwd (activeDir) over launchDir.
 		respPanes, err := client.Get("http://localhost/api/v1/panes?state=blocked")
 		Expect(err).NotTo(HaveOccurred())
 		var panesEnv struct {
@@ -202,6 +202,7 @@ var _ = Describe("Local UDS daemon lifecycle, Gul I1/I3 bridge, multi-client rac
 			Data struct {
 				Panes []struct {
 					PaneID         string `json:"pane_id"`
+					Cwd            string `json:"cwd"`
 					PaneGeneration uint64 `json:"pane_generation"`
 				} `json:"panes"`
 			} `json:"data"`
@@ -210,12 +211,14 @@ var _ = Describe("Local UDS daemon lifecycle, Gul I1/I3 bridge, multi-client rac
 		_ = respPanes.Body.Close()
 		Expect(panesEnv.OK).To(BeTrue())
 		Expect(panesEnv.Data.Panes).To(HaveLen(1))
+		Expect(panesEnv.Data.Panes[0].PaneID).To(Equal("core:default:t3"))
+		Expect(panesEnv.Data.Panes[0].Cwd).To(Equal(activeDir))
 		liveGen := panesEnv.Data.Panes[0].PaneGeneration
 		Expect(liveGen).To(BeNumerically(">=", uint64(1)))
 
 		// 3. Read-only NDJSON pane.watch snapshot over UDS.
 		watchCtx, watchCancel := context.WithCancel(context.Background())
-		watchReq, err := http.NewRequestWithContext(watchCtx, http.MethodGet, "http://localhost/api/v1/panes/t3/watch?tail_lines=10", nil)
+		watchReq, err := http.NewRequestWithContext(watchCtx, http.MethodGet, "http://localhost/api/v1/panes/core:default:t3/watch?tail_lines=10", nil)
 		Expect(err).NotTo(HaveOccurred())
 		watchResp, err := client.Do(watchReq)
 		Expect(err).NotTo(HaveOccurred())
@@ -242,13 +245,13 @@ var _ = Describe("Local UDS daemon lifecycle, Gul I1/I3 bridge, multi-client rac
 				defer wg.Done()
 				tok, signErr := security.SignToken(stepupKey, security.StepupClaims{
 					V:               1,
-					PaneID:          "t3",
+					PaneID:          "core:default:t3",
 					PaneGeneration:  liveGen,
 					PrincipalRef:    fmt.Sprintf("gul-session:contender_%02d_abcdef12", workerIdx),
 					ClientSessionID: fmt.Sprintf("cs_contender_%02d_9999", workerIdx),
 					Origin:          "local",
 					IssuedAt:        nowUnix,
-					ExpiresAt:       nowUnix + 2, // 2-second TTL to exercise live expiry revocation
+					ExpiresAt:       nowUnix + 2,
 					Nonce:           fmt.Sprintf("nonce_contender_%02d_0123456789", workerIdx),
 				})
 				if signErr != nil {
@@ -256,7 +259,7 @@ var _ = Describe("Local UDS daemon lifecycle, Gul I1/I3 bridge, multi-client rac
 				}
 				body := fmt.Sprintf(`{"pane_generation":%d,"stepup_token":%q,"force_preempt":false}`, liveGen, tok)
 				c := newUDSHTTPClient(paths.SocketPath)
-				resp, reqErr := c.Post("http://localhost/api/v1/panes/t3/takeover", "application/json", strings.NewReader(body))
+				resp, reqErr := c.Post("http://localhost/api/v1/panes/core:default:t3/takeover", "application/json", strings.NewReader(body))
 				if reqErr != nil {
 					return
 				}
@@ -285,24 +288,32 @@ var _ = Describe("Local UDS daemon lifecycle, Gul I1/I3 bridge, multi-client rac
 		Expect(lockedErrors.Load()).To(Equal(int32(contenders - 1)))
 		Expect(winnerLease).To(HavePrefix("lease_"))
 
-		// 5. Winner relays input & resize to fakehc; AQUARIUM_CONTEXT must be stripped!
-		secretInput := "y\n"
-		inBody := fmt.Sprintf(
-			`{"lease_id":%q,"pane_generation":%d,"stepup_token":%q,"data_b64":%q}`,
-			winnerLease,
-			liveGen,
-			winnerToken,
-			base64.StdEncoding.EncodeToString([]byte(secretInput)),
-		)
-		inResp, err := client.Post("http://localhost/api/v1/panes/t3/input", "application/json", strings.NewReader(inBody))
+		// 5. Winner relays newline-submitted dialog answer ("y\n" -> hc send --force) AND navigation key ("\x1b[B" -> hc keys down);
+		// resize on core:* returns 422 TARGET_INCOMPATIBLE without invoking fakehc resize!
+		for _, payload := range []string{"y\n", "\x1b[B"} {
+			inBody := fmt.Sprintf(
+				`{"lease_id":%q,"pane_generation":%d,"stepup_token":%q,"data_b64":%q}`,
+				winnerLease,
+				liveGen,
+				winnerToken,
+				base64.StdEncoding.EncodeToString([]byte(payload)),
+			)
+			inResp, reqErr := client.Post("http://localhost/api/v1/panes/core:default:t3/input", "application/json", strings.NewReader(inBody))
+			Expect(reqErr).NotTo(HaveOccurred())
+			_ = inResp.Body.Close()
+			Expect(inResp.StatusCode).To(Equal(http.StatusOK))
+		}
+
+		rszBody := fmt.Sprintf(`{"lease_id":%q,"pane_generation":%d,"stepup_token":%q,"cols":120,"rows":40}`, winnerLease, liveGen, winnerToken)
+		rszResp, err := client.Post("http://localhost/api/v1/panes/core:default:t3/resize", "application/json", strings.NewReader(rszBody))
 		Expect(err).NotTo(HaveOccurred())
-		_ = inResp.Body.Close()
-		Expect(inResp.StatusCode).To(Equal(http.StatusOK))
+		_ = rszResp.Body.Close()
+		Expect(rszResp.StatusCode).To(Equal(http.StatusUnprocessableEntity))
 
 		// 6. Wait via read-only pane.status until the 2s lease expires (takeover.locked == false),
-		// then prove subsequent pane.input is immediately rejected (403 STEPUP_EXPIRED) with zero late bytes sent to fakehc.
+		// then prove subsequent pane.input is immediately rejected (403 STEPUP_EXPIRED).
 		Eventually(func() bool {
-			r, getErr := client.Get("http://localhost/api/v1/panes/t3")
+			r, getErr := client.Get("http://localhost/api/v1/panes/core:default:t3")
 			if getErr != nil {
 				return true
 			}
@@ -329,29 +340,36 @@ var _ = Describe("Local UDS daemon lifecycle, Gul I1/I3 bridge, multi-client rac
 			winnerToken,
 			base64.StdEncoding.EncodeToString([]byte("late\n")),
 		)
-		lateResp, err := client.Post("http://localhost/api/v1/panes/t3/input", "application/json", strings.NewReader(lateBody))
+		lateResp, err := client.Post("http://localhost/api/v1/panes/core:default:t3/input", "application/json", strings.NewReader(lateBody))
 		Expect(err).NotTo(HaveOccurred())
 		_ = lateResp.Body.Close()
 		Expect(lateResp.StatusCode).To(Equal(http.StatusForbidden))
 
-		// Inspect fakehc state file: input delivered once, AQUARIUM_CONTEXT stripped, zero invasive violations.
+		// Inspect fakehc state file: send --force + keys delivered, AQUARIUM_CONTEXT stripped, zero invasive/resize violations.
 		rawStateAfter, err := os.ReadFile(stateFile)
 		Expect(err).NotTo(HaveOccurred())
 		var afterState struct {
 			SentInputs []struct {
-				Address            string `json:"address"`
-				Data               string `json:"data"`
-				HadAquariumContext bool   `json:"had_aquarium_context"`
+				Method             string   `json:"method"`
+				Force              bool     `json:"force"`
+				Address            string   `json:"address"`
+				Data               string   `json:"data"`
+				Keys               []string `json:"keys"`
+				HadAquariumContext bool     `json:"had_aquarium_context"`
 			} `json:"sent_inputs"`
 			Violations []string `json:"violations"`
 		}
 		Expect(json.Unmarshal(rawStateAfter, &afterState)).To(Succeed())
 		Expect(afterState.Violations).To(BeEmpty())
-		Expect(afterState.SentInputs).To(HaveLen(1))
-		Expect(afterState.SentInputs[0].Data).To(Equal(secretInput))
+		Expect(afterState.SentInputs).To(HaveLen(2))
+		Expect(afterState.SentInputs[0].Method).To(Equal("send"))
+		Expect(afterState.SentInputs[0].Force).To(BeTrue())
+		Expect(afterState.SentInputs[0].Data).To(Equal("y"))
 		Expect(afterState.SentInputs[0].HadAquariumContext).To(BeFalse())
+		Expect(afterState.SentInputs[1].Method).To(Equal("keys"))
+		Expect(afterState.SentInputs[1].Keys).To(Equal([]string{"down"}))
+		Expect(afterState.SentInputs[1].HadAquariumContext).To(BeFalse())
 
-		// Verify 0600 takeover-audit.jsonl contains byte_count only and zero raw keystrokes/tokens.
 		auditSt, err := os.Lstat(paths.AuditLogPath)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(auditSt.Mode().Perm()).To(Equal(os.FileMode(0o600)))
@@ -360,7 +378,6 @@ var _ = Describe("Local UDS daemon lifecycle, Gul I1/I3 bridge, multi-client rac
 		Expect(string(auditRaw)).NotTo(ContainSubstring(winnerToken))
 		Expect(string(auditRaw)).To(ContainSubstring(`"byte_count":2`))
 
-		// Shutdown airlock cleanly and confirm fakehc process is still alive.
 		cancel()
 		Expect(<-errCh).NotTo(HaveOccurred())
 		Expect(syscall.Kill(hcProc.Process.Pid, 0)).To(Succeed())

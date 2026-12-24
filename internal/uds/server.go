@@ -32,6 +32,7 @@ type ServerOptions struct {
 	InstanceID        string
 	Paths             config.Paths
 	InitialConfig     config.Config
+	Router            *herdr.RuntimeRouter
 	Bridge            *herdr.Bridge
 	Takeover          TakeoverController
 	WatchHub          *WatchHub
@@ -45,7 +46,7 @@ type Server struct {
 	toolVersion       string
 	instanceID        string
 	paths             config.Paths
-	bridge            *herdr.Bridge
+	router            *herdr.RuntimeRouter
 	takeover          TakeoverController
 	watchHub          *WatchHub
 	now               func() time.Time
@@ -73,9 +74,13 @@ func NewServer(opts ServerOptions) *Server {
 	if hub == nil {
 		hub = NewWatchHub()
 	}
-	bridge := opts.Bridge
-	if bridge == nil {
-		bridge = herdr.NewBridge(nil, nil, nil, nowFn)
+	router := opts.Router
+	if router == nil {
+		bridge := opts.Bridge
+		if bridge == nil {
+			bridge = herdr.NewBridge(nil, nil, nil, nowFn)
+		}
+		router = herdr.NewRuntimeRouter(nil, bridge)
 	}
 	keepalive := opts.KeepaliveInterval
 	if keepalive <= 0 {
@@ -90,7 +95,7 @@ func NewServer(opts ServerOptions) *Server {
 		toolVersion:       toolVer,
 		instanceID:        opts.InstanceID,
 		paths:             opts.Paths,
-		bridge:            bridge,
+		router:            router,
 		takeover:          opts.Takeover,
 		watchHub:          hub,
 		now:               nowFn,
@@ -107,7 +112,7 @@ func NewServer(opts ServerOptions) *Server {
 		if maxLines <= 0 {
 			maxLines = config.DefaultScrollbackLines
 		}
-		return s.bridge.ReadPaneSnapshot(ctx, paneID, curCfg.WorkspaceRoots, maxLines, s.leaseLookup)
+		return s.router.ReadPaneSnapshot(ctx, paneID, maxLines, s.leaseLookup)
 	})
 	return s
 }
@@ -193,7 +198,13 @@ func (s *Server) handleSessionsList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sessions, err := s.bridge.ListSessions(r.Context(), cfg.WorkspaceRoots)
+	rtFilter := r.URL.Query().Get("runtime")
+	if !herdr.IsValidRuntimeFilter(rtFilter) {
+		writeEnvelopeAPIError(w, invalidReq("invalid runtime query parameter"), hdr.RequestID)
+		return
+	}
+
+	sessions, err := s.router.ListSessions(r.Context(), rtFilter)
 	if err != nil {
 		writeHerdrError(w, err, hdr.RequestID)
 		return
@@ -214,6 +225,25 @@ func (s *Server) handlePanesList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	q := r.URL.Query()
+	filterRuntime := q.Get("runtime")
+	if !herdr.IsValidRuntimeFilter(filterRuntime) {
+		writeEnvelopeAPIError(w, invalidReq("invalid runtime query parameter"), hdr.RequestID)
+		return
+	}
+	filterSession := q.Get("session_id")
+	if filterSession != "" {
+		if _, _, err := herdr.ParseSessionID(filterSession); err != nil {
+			writeEnvelopeAPIError(w, invalidReq("invalid session_id query parameter"), hdr.RequestID)
+			return
+		}
+	}
+	filterWorkspace := q.Get("workspace_id")
+	if filterWorkspace != "" {
+		if _, _, _, err := herdr.ParseWorkspaceID(filterWorkspace); err != nil {
+			writeEnvelopeAPIError(w, invalidReq("invalid workspace_id query parameter"), hdr.RequestID)
+			return
+		}
+	}
 	filterRef := q.Get("context_ref")
 	if filterRef != "" && !herdr.IsValidContextRef(filterRef) {
 		writeEnvelopeAPIError(w, invalidReq("invalid context_ref query parameter"), hdr.RequestID)
@@ -225,7 +255,13 @@ func (s *Server) handlePanesList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	panes, err := s.bridge.ListPanes(r.Context(), cfg.WorkspaceRoots, filterRef, filterState, s.leaseLookup)
+	panes, err := s.router.ListPanes(r.Context(), herdr.PaneFilter{
+		Runtime:     filterRuntime,
+		SessionID:   filterSession,
+		WorkspaceID: filterWorkspace,
+		ContextRef:  filterRef,
+		State:       filterState,
+	}, s.leaseLookup)
 	if err != nil {
 		writeHerdrError(w, err, hdr.RequestID)
 		return
@@ -262,7 +298,7 @@ func (s *Server) handlePaneSubroute(w http.ResponseWriter, r *http.Request, tail
 			writeEnvelopeAPIError(w, invalidReq("pane.status requires GET"), hdr.RequestID)
 			return
 		}
-		pane, err := s.bridge.GetPane(r.Context(), paneID, cfg.WorkspaceRoots, s.leaseLookup)
+		pane, err := s.router.GetPane(r.Context(), paneID, s.leaseLookup)
 		if err != nil {
 			writeHerdrError(w, err, hdr.RequestID)
 			return
@@ -319,7 +355,7 @@ func (s *Server) handlePaneTakeover(w http.ResponseWriter, r *http.Request, pane
 
 	switch r.Method {
 	case http.MethodPost:
-		pane, err := s.bridge.GetPane(r.Context(), paneID, cfg.WorkspaceRoots, s.leaseLookup)
+		pane, err := s.router.GetPane(r.Context(), paneID, s.leaseLookup)
 		if err != nil {
 			writeHerdrError(w, err, hdr.RequestID)
 			return
@@ -332,7 +368,11 @@ func (s *Server) handlePaneTakeover(w http.ResponseWriter, r *http.Request, pane
 		writeEnvelopeData(w, r.Method, data, hdr.RequestID)
 
 	case http.MethodDelete:
-		data, apiErr := s.takeover.HandleRelease(r.Context(), paneID, hdr, body)
+		targetID := paneID
+		if pane, err := s.router.GetPane(r.Context(), paneID, nil); err == nil && pane.PaneID != "" {
+			targetID = pane.PaneID
+		}
+		data, apiErr := s.takeover.HandleRelease(r.Context(), targetID, hdr, body)
 		if apiErr != nil {
 			writeEnvelopeAPIError(w, apiErr, hdr.RequestID)
 			return
@@ -365,14 +405,14 @@ func (s *Server) handlePaneInput(w http.ResponseWriter, r *http.Request, paneID 
 		return
 	}
 
-	pane, err := s.bridge.GetPane(r.Context(), paneID, cfg.WorkspaceRoots, s.leaseLookup)
+	pane, err := s.router.GetPane(r.Context(), paneID, s.leaseLookup)
 	if err != nil {
 		writeHerdrError(w, err, hdr.RequestID)
 		return
 	}
 
 	data, apiErr := s.takeover.HandleInput(r.Context(), pane, hdr, body, cfg.RemoteTerminalEnabled, func(raw []byte) error {
-		return s.bridge.Client.SendInput(r.Context(), paneID, raw)
+		return s.router.SendInput(r.Context(), pane.PaneID, raw)
 	})
 	if apiErr != nil {
 		writeEnvelopeAPIError(w, apiErr, hdr.RequestID)
@@ -402,14 +442,14 @@ func (s *Server) handlePaneResize(w http.ResponseWriter, r *http.Request, paneID
 		return
 	}
 
-	pane, err := s.bridge.GetPane(r.Context(), paneID, cfg.WorkspaceRoots, s.leaseLookup)
+	pane, err := s.router.GetPane(r.Context(), paneID, s.leaseLookup)
 	if err != nil {
 		writeHerdrError(w, err, hdr.RequestID)
 		return
 	}
 
 	data, apiErr := s.takeover.HandleResize(r.Context(), pane, hdr, body, cfg.RemoteTerminalEnabled, func(cols, rows int) error {
-		return s.bridge.Client.ResizeTerminal(r.Context(), paneID, cols, rows)
+		return s.router.ResizePane(r.Context(), pane.PaneID, cols, rows)
 	})
 	if apiErr != nil {
 		writeEnvelopeAPIError(w, apiErr, hdr.RequestID)
@@ -447,10 +487,7 @@ func (s *Server) handleServiceReload(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	if s.takeover != nil {
-		s.takeover.FlushIncompatible(r.Context(), nextCfg, func(paneID string) bool {
-			_, err := s.bridge.GetPane(r.Context(), paneID, nextCfg.WorkspaceRoots, nil)
-			return err == nil
-		})
+		s.takeover.FlushIncompatible(r.Context(), nextCfg, nil)
 	}
 
 	writeEnvelopeData(w, r.Method, map[string]any{
@@ -474,22 +511,55 @@ func readBoundedJSONBody(body io.ReadCloser, maxBytes int64) ([]byte, error) {
 	return raw, nil
 }
 
-func writeHerdrError(w http.ResponseWriter, err error, requestID string) {
-	if errors.Is(err, herdr.ErrUnavailable) {
-		writeEnvelopeAPIError(w, &APIError{
+func mapHerdrError(err error) *APIError {
+	switch {
+	case errors.Is(err, herdr.ErrUnavailable):
+		return &APIError{
 			HTTPStatus: http.StatusServiceUnavailable,
 			Code:       "HERDR_UNAVAILABLE",
-			Message:    "herdr-core runtime is unavailable",
+			Message:    "herdr runtime is unavailable",
 			Retryable:  false,
-		}, requestID)
-		return
+		}
+	case errors.Is(err, herdr.ErrSessionNotFound):
+		return &APIError{
+			HTTPStatus: http.StatusNotFound,
+			Code:       "SESSION_NOT_FOUND",
+			Message:    "session not found",
+			Retryable:  false,
+		}
+	case errors.Is(err, herdr.ErrWorkspaceNotFound):
+		return &APIError{
+			HTTPStatus: http.StatusNotFound,
+			Code:       "WORKSPACE_NOT_FOUND",
+			Message:    "workspace not found",
+			Retryable:  false,
+		}
+	case errors.Is(err, herdr.ErrTargetIncompatible):
+		return &APIError{
+			HTTPStatus: http.StatusUnprocessableEntity,
+			Code:       "TARGET_INCOMPATIBLE",
+			Message:    "operation is incompatible with target runtime or pane",
+			Retryable:  false,
+		}
+	case errors.Is(err, herdr.ErrInvalidTarget), errors.Is(err, herdr.ErrInvalidSessionID), errors.Is(err, herdr.ErrInvalidWorkspaceID):
+		return &APIError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       "INVALID_REQUEST",
+			Message:    err.Error(),
+			Retryable:  false,
+		}
+	default:
+		return &APIError{
+			HTTPStatus: http.StatusNotFound,
+			Code:       "PANE_NOT_FOUND",
+			Message:    "pane not found",
+			Retryable:  false,
+		}
 	}
-	writeEnvelopeAPIError(w, &APIError{
-		HTTPStatus: http.StatusNotFound,
-		Code:       "PANE_NOT_FOUND",
-		Message:    "pane not found or outside workspace/agent allowlist",
-		Retryable:  false,
-	}, requestID)
+}
+
+func writeHerdrError(w http.ResponseWriter, err error, requestID string) {
+	writeEnvelopeAPIError(w, mapHerdrError(err), requestID)
 }
 
 func writeEnvelopeData(w http.ResponseWriter, method string, data any, requestID string) {

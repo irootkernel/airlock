@@ -350,6 +350,8 @@ def verify_uds_stress_and_fakehc(
         ctx_data = json.loads(ctx_proc.stdout)["data"]
         assert ctx_data["service_state"] == "running"
         assert len(ctx_data["panes"]) == 1
+        pane_id = ctx_data["panes"][0]["pane_id"]
+        assert pane_id == "core:default:t3"
         pane_gen = ctx_data["panes"][0]["pane_generation"]
 
         key_bytes = (home / "run" / "stepup.key").read_bytes()
@@ -362,7 +364,7 @@ def verify_uds_stress_and_fakehc(
                 key_bytes,
                 {
                     "v": 1,
-                    "pane_id": "t3",
+                    "pane_id": pane_id,
                     "pane_generation": pane_gen,
                     "principal_ref": f"gul-session:deploy_worker_{idx:02d}_123456",
                     "client_session_id": f"cs_deploy_{idx:02d}_abcdef",
@@ -382,7 +384,7 @@ def verify_uds_stress_and_fakehc(
             code, raw = uds_request(
                 sock_path,
                 "POST",
-                "/api/v1/panes/t3/takeover",
+                f"/api/v1/panes/{pane_id}/takeover",
                 body=payload,
                 headers={"Content-Type": "application/json"},
             )
@@ -410,7 +412,7 @@ def verify_uds_stress_and_fakehc(
         code_in, _ = uds_request(
             sock_path,
             "POST",
-            "/api/v1/panes/t3/input",
+            f"/api/v1/panes/{pane_id}/input",
             body=input_payload,
             headers={"Content-Type": "application/json"},
         )
@@ -423,7 +425,7 @@ def verify_uds_stress_and_fakehc(
             expired_code, _ = uds_request(
                 sock_path,
                 "POST",
-                "/api/v1/panes/t3/input",
+                f"/api/v1/panes/{pane_id}/input",
                 body=input_payload,
                 headers={"Content-Type": "application/json"},
             )

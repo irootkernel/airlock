@@ -56,12 +56,11 @@ type Paths struct {
 	DaemonLogPath  string
 }
 
-// Config holds effective Airlock daemon configuration values.
+// Config holds effective Airlock daemon configuration values (3-key flat schema).
 type Config struct {
-	ScrollbackLines       int      `json:"scrollback_lines"`
-	RemoteTerminalEnabled bool     `json:"remote_terminal_enabled"`
-	WorkspaceRoots        []string `json:"workspace_roots"`
-	AuditRetentionDays    int      `json:"audit_retention_days"`
+	ScrollbackLines       int  `json:"scrollback_lines"`
+	RemoteTerminalEnabled bool `json:"remote_terminal_enabled"`
+	AuditRetentionDays    int  `json:"audit_retention_days"`
 }
 
 // RepoConfig represents the optional repository-root /config.yaml test isolation helper.
@@ -75,7 +74,6 @@ func DefaultConfig() Config {
 	return Config{
 		ScrollbackLines:       DefaultScrollbackLines,
 		RemoteTerminalEnabled: DefaultRemoteTerminalEnabled,
-		WorkspaceRoots:        []string{},
 		AuditRetentionDays:    DefaultAuditRetentionDays,
 	}
 }
@@ -429,11 +427,7 @@ func ParseConfigYAML(raw []byte) (Config, error) {
 				return Config{}, fmt.Errorf("%w: remote_terminal_enabled must be 'true' or 'false'", ErrInvalidConfig)
 			}
 		case "workspace_roots":
-			roots, rootErr := parseWorkspaceRoots(v)
-			if rootErr != nil {
-				return Config{}, rootErr
-			}
-			cfg.WorkspaceRoots = roots
+			// Silently ignore legacy v0.1.0 workspace_roots entries when upgrading existing config.yaml files.
 		case "audit_retention_days":
 			if !digitsRe.MatchString(v) {
 				return Config{}, fmt.Errorf("%w: audit_retention_days %q must be a positive integer", ErrInvalidConfig, v)
@@ -448,30 +442,6 @@ func ParseConfigYAML(raw []byte) (Config, error) {
 		}
 	}
 	return cfg, nil
-}
-
-func parseWorkspaceRoots(raw string) ([]string, error) {
-	if raw == "" {
-		return []string{}, nil
-	}
-	parts := strings.Split(raw, ",")
-	seen := make(map[string]struct{}, len(parts))
-	roots := make([]string, 0, len(parts))
-	for _, part := range parts {
-		item := strings.TrimSpace(part)
-		if item == "" {
-			return nil, fmt.Errorf("%w: workspace_roots contains empty path entry", ErrInvalidConfig)
-		}
-		cleaned, err := cleanStrictAbsPath(item)
-		if err != nil {
-			return nil, fmt.Errorf("%w: workspace_roots entry %q is not a canonical absolute path", ErrInvalidConfig, item)
-		}
-		if _, exists := seen[cleaned]; !exists {
-			seen[cleaned] = struct{}{}
-			roots = append(roots, cleaned)
-		}
-	}
-	return roots, nil
 }
 
 // LoadEffective reads <AIRLOCK_HOME>/config.yaml without mutating disk; returns DefaultConfig() and exists=false when absent.
@@ -515,21 +485,14 @@ func LoadEffective(paths Paths) (Config, bool, error) {
 	return cfg, true, nil
 }
 
-// FormatYAML renders cfg in Airlock's canonical flat YAML format.
+// FormatYAML renders cfg in Airlock's canonical 3-key flat YAML format.
 func FormatYAML(cfg Config) string {
-	rootsCSV := strings.Join(cfg.WorkspaceRoots, ",")
 	var b strings.Builder
 	b.WriteString("# Airlock user-global configuration (<AIRLOCK_HOME>/config.yaml, mode 0600)\n")
 	fmt.Fprintf(&b, "scrollback_lines: %d\n", cfg.ScrollbackLines)
 	fmt.Fprintf(&b, "remote_terminal_enabled: %t\n", cfg.RemoteTerminalEnabled)
-	fmt.Fprintf(&b, "workspace_roots: %s\n", formatQuotedYAMLString(rootsCSV))
 	fmt.Fprintf(&b, "audit_retention_days: %d\n", cfg.AuditRetentionDays)
 	return b.String()
-}
-
-func formatQuotedYAMLString(s string) string {
-	escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\t", `\t`).Replace(s)
-	return `"` + escaped + `"`
 }
 
 // InitConfig creates <AIRLOCK_HOME> (0700) and <AIRLOCK_HOME>/config.yaml (0600) with defaults, refusing to overwrite an existing config.yaml.
