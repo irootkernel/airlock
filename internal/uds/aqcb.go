@@ -11,8 +11,8 @@ import (
 // ErrInvalidAQCBBundle indicates an empty or missing entrypoint in an AQCB schema bundle.
 var ErrInvalidAQCBBundle = errors.New("invalid AQCB contract bundle")
 
-// AirlockAPISchemaEntryJSON is Airlock's single-file JSON Schema 2020-12 contract descriptor for /api/v1.
-const AirlockAPISchemaEntryJSON = `{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"aquarium://airlock/api/v1","title":"Airlock UDS Operations API v1","type":"object"}`
+// AirlockAPISchemaEntryJSON is Airlock's single-file JSON Schema 2020-12 contract descriptor for /api/v1 (v0.2.0).
+const AirlockAPISchemaEntryJSON = `{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"aquarium://airlock/api/v1","title":"Airlock Dual-Runtime UDS Operations API v1 (v0.2.0)","type":"object","properties":{"operations":{"type":"array","items":{"enum":["sessions.list","workspaces.list","panes.list","pane.create","pane.status","pane.watch","pane.takeover.acquire","pane.takeover.release","pane.input","pane.resize","service.reload"]}}}}`
 
 // ComputeAQCBDigest computes a Gul Rev 1.7.0 §9.1 contract digest ("sha256:<64-lowercase-hex>").
 // Single-file bundles hash raw entrypoint bytes directly; multi-file bundles use the AQCB v1 binary framing

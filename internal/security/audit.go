@@ -20,15 +20,17 @@ const (
 	AuditLeaseDenied    = "lease_denied"
 	AuditInputRelayed   = "input_relayed"
 	AuditResizeRelayed  = "resize_relayed"
+	AuditPaneCreated    = "pane_created"
 )
 
 // AuditEntry represents a single redacted JSON line in <AIRLOCK_HOME>/logs/takeover-audit.jsonl.
-// Raw keystroke bytes (data_b64), stepup_token strings, and stepup.key secrets are structurally excluded.
+// Raw keystroke bytes (data_b64), shell command arguments, stepup_token strings, and stepup.key secrets are structurally excluded.
 type AuditEntry struct {
 	TS             string `json:"ts"`
 	Event          string `json:"event"`
 	PaneID         string `json:"pane_id"`
 	PaneGeneration uint64 `json:"pane_generation"`
+	SessionID      string `json:"session_id,omitempty"`
 	LeaseID        string `json:"lease_id,omitempty"`
 	PrincipalRef   string `json:"principal_ref,omitempty"`
 	Origin         string `json:"origin,omitempty"`

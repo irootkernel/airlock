@@ -872,6 +872,11 @@ func (b *TUIBridge) CreatePane(ctx context.Context, params CreatePaneParams) (Pa
 	if dirErr != nil {
 		return PaneSummary{}, dirErr
 	}
+	if params.BeforeSpawn != nil {
+		if err := params.BeforeSpawn(); err != nil {
+			return PaneSummary{}, err
+		}
+	}
 
 	createdLocalID, createErr := b.Client.CreatePane(ctx, TUICreateRequest{
 		SessionName:      sessName,

@@ -82,12 +82,33 @@ func (s *Server) handleOperations(w http.ResponseWriter, r *http.Request) {
 				"actor":  "user",
 			},
 			{
+				"id":     "workspaces.list",
+				"method": "GET",
+				"path":   "/workspaces",
+				"class":  "read",
+				"remote": remote,
+				"actor":  "user",
+			},
+			{
 				"id":     "panes.list",
 				"method": "GET",
 				"path":   "/panes",
 				"class":  "read",
 				"remote": remote,
 				"actor":  "user",
+			},
+			{
+				"id":          "pane.create",
+				"method":      "POST",
+				"path":        "/panes",
+				"class":       "action",
+				"remote":      remote,
+				"actor":       "user",
+				"idempotency": "none",
+				"preconditions": []map[string]string{
+					{"in": "body", "name": "session_id"},
+					{"in": "body", "name": "stepup_token"},
+				},
 			},
 			{
 				"id":     "pane.status",

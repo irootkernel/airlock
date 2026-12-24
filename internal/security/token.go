@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 )
 
 const (
@@ -18,10 +20,15 @@ const (
 	// MaxClockSkewSeconds is the maximum tolerated future issued_at clock skew.
 	MaxClockSkewSeconds int64 = 5
 	stepupSigningPrefix       = "airlock.stepup/v1."
+
+	// OperationPaneTakeover is the default operation bound to existing-pane takeover/input/resize tokens.
+	OperationPaneTakeover = "pane.takeover"
+	// OperationPaneCreate is the closed operation identifier bound to user-authorized POST /api/v1/panes tokens.
+	OperationPaneCreate = "pane.create"
 )
 
 var (
-	// ErrStepupRequired indicates a missing, malformed, bad-signature, skewed, or mismatched stepup_token (403 STEPUP_REQUIRED).
+	// ErrStepupRequired indicates a missing, malformed, bad-signature, skewed, replayed, or mismatched stepup_token (403 STEPUP_REQUIRED).
 	ErrStepupRequired = errors.New("valid step-up HMAC token required")
 	// ErrStepupExpired indicates an otherwise valid stepup_token or takeover lease has reached expires_at (403 STEPUP_EXPIRED).
 	ErrStepupExpired = errors.New("step-up token or takeover lease expired")
@@ -37,9 +44,10 @@ var (
 	tokenNonceRe         = regexp.MustCompile(`^[A-Za-z0-9_-]{16,128}$`)
 )
 
-// StepupClaims represents the verified payload of an airlock.stepup/v1 HMAC token.
+// StepupClaims represents the verified payload of an airlock.stepup/v1 takeover HMAC token.
 type StepupClaims struct {
 	V               int    `json:"v"`
+	Operation       string `json:"operation,omitempty"`
 	PaneID          string `json:"pane_id"`
 	PaneGeneration  uint64 `json:"pane_generation"`
 	PrincipalRef    string `json:"principal_ref"`
@@ -50,8 +58,27 @@ type StepupClaims struct {
 	Nonce           string `json:"nonce"`
 }
 
+// CreateStepupClaims represents the verified payload of an airlock.stepup/v1 pane.create HMAC token.
+type CreateStepupClaims struct {
+	V               int      `json:"v"`
+	Operation       string   `json:"operation"`
+	SessionID       string   `json:"session_id"`
+	WorkspaceID     string   `json:"workspace_id"`
+	TargetPaneID    string   `json:"target_pane_id"`
+	Mode            string   `json:"mode"`
+	Cwd             string   `json:"cwd"`
+	Command         []string `json:"command"`
+	PrincipalRef    string   `json:"principal_ref"`
+	ClientSessionID string   `json:"client_session_id"`
+	Origin          string   `json:"origin"`
+	IssuedAt        int64    `json:"issued_at"`
+	ExpiresAt       int64    `json:"expires_at"`
+	Nonce           string   `json:"nonce"`
+}
+
 type strictWireClaims struct {
 	V               *int    `json:"v"`
+	Operation       *string `json:"operation"`
 	PaneID          *string `json:"pane_id"`
 	PaneGeneration  *uint64 `json:"pane_generation"`
 	PrincipalRef    *string `json:"principal_ref"`
@@ -62,7 +89,24 @@ type strictWireClaims struct {
 	Nonce           *string `json:"nonce"`
 }
 
-// VerifyParams supplies request-context expectations against which a stepup_token is verified.
+type strictCreateWireClaims struct {
+	V               *int      `json:"v"`
+	Operation       *string   `json:"operation"`
+	SessionID       *string   `json:"session_id"`
+	WorkspaceID     *string   `json:"workspace_id"`
+	TargetPaneID    *string   `json:"target_pane_id"`
+	Mode            *string   `json:"mode"`
+	Cwd             *string   `json:"cwd"`
+	Command         *[]string `json:"command"`
+	PrincipalRef    *string   `json:"principal_ref"`
+	ClientSessionID *string   `json:"client_session_id"`
+	Origin          *string   `json:"origin"`
+	IssuedAt        *int64    `json:"issued_at"`
+	ExpiresAt       *int64    `json:"expires_at"`
+	Nonce           *string   `json:"nonce"`
+}
+
+// VerifyParams supplies request-context expectations against which a takeover stepup_token is verified.
 type VerifyParams struct {
 	Token                 string
 	ExpectedPaneID        string
@@ -72,10 +116,29 @@ type VerifyParams struct {
 	RemoteTerminalEnabled bool
 }
 
-// Verifier validates v1.<payload_b64url>.<sig_b64url> HMAC-SHA256 tokens using a 32-byte stepup.key and injectable Clock.
+// VerifyCreateParams supplies the 6 execution-determining creation fields against which a pane.create stepup_token is verified.
+type VerifyCreateParams struct {
+	Token                 string
+	ExpectedSessionID     string
+	ExpectedWorkspaceID   string
+	ExpectedTargetPaneID  string
+	ExpectedMode          string
+	ExpectedCwd           string
+	ExpectedCommand       []string
+	HeaderPrincipalRef    string
+	HeaderOrigin          string
+	RemoteTerminalEnabled bool
+	DeferNonceConsume     bool
+}
+
+// Verifier validates v1.<payload_b64url>.<sig_b64url> HMAC-SHA256 tokens using a 32-byte stepup.key,
+// injectable Clock, and an in-memory expiring nonce map for one-time pane.create token consumption.
 type Verifier struct {
 	key   [StepupKeySize]byte
 	clock Clock
+
+	mu             sync.Mutex
+	consumedNonces map[string]int64
 }
 
 // NewVerifier constructs a constant-time HMAC-SHA256 step-up token verifier.
@@ -89,30 +152,29 @@ func NewVerifier(key []byte, clock Clock) (*Verifier, error) {
 	var v Verifier
 	copy(v.key[:], key)
 	v.clock = clock
+	v.consumedNonces = make(map[string]int64)
 	return &v, nil
 }
 
-// Verify checks signature authenticity, closed JSON schema, principal/origin binding, 300s TTL + 5s skew bounds,
-// and target (pane_id, pane_generation) binding. Never echoes secret key or raw token bytes in errors.
-func (v *Verifier) Verify(p VerifyParams) (StepupClaims, error) {
-	if p.Token == "" {
-		return StepupClaims{}, ErrStepupRequired
+func (v *Verifier) verifyEnvelopeAndMAC(token string) ([]byte, error) {
+	if token == "" {
+		return nil, ErrStepupRequired
 	}
-	parts := strings.Split(p.Token, ".")
+	parts := strings.Split(token, ".")
 	if len(parts) != 3 || parts[0] != "v1" || parts[1] == "" || parts[2] == "" {
-		return StepupClaims{}, ErrStepupRequired
+		return nil, ErrStepupRequired
 	}
 	if strings.ContainsRune(parts[1], '=') || strings.ContainsRune(parts[2], '=') {
-		return StepupClaims{}, ErrStepupRequired
+		return nil, ErrStepupRequired
 	}
 
 	payloadJSON, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return StepupClaims{}, ErrStepupRequired
+		return nil, ErrStepupRequired
 	}
 	gotSig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil || len(gotSig) != sha256.Size {
-		return StepupClaims{}, ErrStepupRequired
+		return nil, ErrStepupRequired
 	}
 
 	mac := hmac.New(sha256.New, v.key[:])
@@ -120,16 +182,68 @@ func (v *Verifier) Verify(p VerifyParams) (StepupClaims, error) {
 	_, _ = mac.Write([]byte(parts[1]))
 	expectedSig := mac.Sum(nil)
 	if !hmac.Equal(gotSig, expectedSig) {
-		return StepupClaims{}, ErrStepupRequired
+		return nil, ErrStepupRequired
+	}
+	return payloadJSON, nil
+}
+
+func (v *Verifier) verifyCommonClaims(
+	version int,
+	principalRef, clientSessionID, nonce, origin string,
+	issuedAt, expiresAt int64,
+	headerPrincipalRef, headerOrigin string,
+	remoteEnabled bool,
+) (int64, error) {
+	if version != 1 {
+		return 0, ErrStepupRequired
+	}
+	if !tokenPrincipalRe.MatchString(principalRef) {
+		return 0, ErrStepupRequired
+	}
+	if headerPrincipalRef != "" && principalRef != headerPrincipalRef {
+		return 0, ErrStepupRequired
+	}
+	if !tokenClientSessionRe.MatchString(clientSessionID) {
+		return 0, ErrStepupRequired
+	}
+	if !tokenNonceRe.MatchString(nonce) {
+		return 0, ErrStepupRequired
+	}
+	if origin != "local" && origin != "remote" {
+		return 0, ErrStepupRequired
+	}
+	if headerOrigin != "" && origin != headerOrigin {
+		return 0, ErrStepupRequired
+	}
+	if origin == "remote" && !remoteEnabled {
+		return 0, ErrRemoteTerminalDisabled
+	}
+
+	nowUnix := v.clock.Now().Unix()
+	if issuedAt > nowUnix+MaxClockSkewSeconds {
+		return 0, ErrStepupRequired
+	}
+	if expiresAt <= issuedAt || (expiresAt-issuedAt) > MaxStepupTTLSeconds {
+		return 0, ErrStepupRequired
+	}
+	if nowUnix >= expiresAt {
+		return 0, ErrStepupExpired
+	}
+	return nowUnix, nil
+}
+
+// Verify checks signature authenticity, closed JSON schema, operation ("pane.takeover" or omitted),
+// principal/origin binding, 300s TTL + 5s skew bounds, and target (pane_id, pane_generation) binding.
+func (v *Verifier) Verify(p VerifyParams) (StepupClaims, error) {
+	payloadJSON, err := v.verifyEnvelopeAndMAC(p.Token)
+	if err != nil {
+		return StepupClaims{}, err
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(payloadJSON))
 	dec.DisallowUnknownFields()
 	var wire strictWireClaims
-	if err := dec.Decode(&wire); err != nil {
-		return StepupClaims{}, ErrStepupRequired
-	}
-	if dec.More() {
+	if err := dec.Decode(&wire); err != nil || dec.More() {
 		return StepupClaims{}, ErrStepupRequired
 	}
 	if wire.V == nil || wire.PaneID == nil || wire.PaneGeneration == nil ||
@@ -138,8 +252,17 @@ func (v *Verifier) Verify(p VerifyParams) (StepupClaims, error) {
 		return StepupClaims{}, ErrStepupRequired
 	}
 
+	op := OperationPaneTakeover
+	if wire.Operation != nil && *wire.Operation != "" {
+		if *wire.Operation != OperationPaneTakeover {
+			return StepupClaims{}, ErrStepupRequired
+		}
+		op = *wire.Operation
+	}
+
 	claims := StepupClaims{
 		V:               *wire.V,
+		Operation:       op,
 		PaneID:          *wire.PaneID,
 		PaneGeneration:  *wire.PaneGeneration,
 		PrincipalRef:    *wire.PrincipalRef,
@@ -150,56 +273,162 @@ func (v *Verifier) Verify(p VerifyParams) (StepupClaims, error) {
 		Nonce:           *wire.Nonce,
 	}
 
-	if claims.V != 1 {
-		return StepupClaims{}, ErrStepupRequired
-	}
-	if !tokenPrincipalRe.MatchString(claims.PrincipalRef) {
-		return StepupClaims{}, ErrStepupRequired
-	}
-	if p.HeaderPrincipalRef != "" && claims.PrincipalRef != p.HeaderPrincipalRef {
-		return StepupClaims{}, ErrStepupRequired
-	}
-	if !tokenClientSessionRe.MatchString(claims.ClientSessionID) {
-		return StepupClaims{}, ErrStepupRequired
-	}
-	if !tokenNonceRe.MatchString(claims.Nonce) {
-		return StepupClaims{}, ErrStepupRequired
-	}
-	if claims.Origin != "local" && claims.Origin != "remote" {
-		return StepupClaims{}, ErrStepupRequired
-	}
-	if p.HeaderOrigin != "" && claims.Origin != p.HeaderOrigin {
-		return StepupClaims{}, ErrStepupRequired
-	}
-	if claims.Origin == "remote" && !p.RemoteTerminalEnabled {
-		return StepupClaims{}, ErrRemoteTerminalDisabled
-	}
-
-	// Target pane_id binding precedes generation/expiry checks so cross-pane token replay always fails closed with STEPUP_REQUIRED.
+	// Target pane_id binding precedes generation/expiry checks so cross-pane token replay fails closed with STEPUP_REQUIRED.
 	if claims.PaneID == "" || claims.PaneID != p.ExpectedPaneID {
 		return StepupClaims{}, ErrStepupRequired
 	}
 
-	nowUnix := v.clock.Now().Unix()
-	if claims.IssuedAt > nowUnix+MaxClockSkewSeconds {
-		return StepupClaims{}, ErrStepupRequired
-	}
-	if claims.ExpiresAt <= claims.IssuedAt || (claims.ExpiresAt-claims.IssuedAt) > MaxStepupTTLSeconds {
-		return StepupClaims{}, ErrStepupRequired
-	}
-	if nowUnix >= claims.ExpiresAt {
-		return StepupClaims{}, ErrStepupExpired
+	if _, err := v.verifyCommonClaims(
+		claims.V,
+		claims.PrincipalRef,
+		claims.ClientSessionID,
+		claims.Nonce,
+		claims.Origin,
+		claims.IssuedAt,
+		claims.ExpiresAt,
+		p.HeaderPrincipalRef,
+		p.HeaderOrigin,
+		p.RemoteTerminalEnabled,
+	); err != nil {
+		return StepupClaims{}, err
 	}
 
 	if claims.PaneGeneration == 0 || claims.PaneGeneration != p.LivePaneGeneration {
 		return StepupClaims{}, ErrPaneGenerationMismatch
 	}
-
 	return claims, nil
 }
 
-// SignToken mints an airlock.stepup/v1 token using a 32-byte stepup.key (used by local same-UID Gul callers and test suites).
+// VerifyCreate checks signature authenticity, closed JSON schema, operation == "pane.create",
+// exact 1:1 6-field execution binding (session_id, workspace_id, target_pane_id, mode, cwd, command),
+// <= 300s TTL + <= 5s skew bounds, and one-time in-memory nonce replay protection.
+func (v *Verifier) VerifyCreate(p VerifyCreateParams) (CreateStepupClaims, error) {
+	payloadJSON, err := v.verifyEnvelopeAndMAC(p.Token)
+	if err != nil {
+		return CreateStepupClaims{}, err
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(payloadJSON))
+	dec.DisallowUnknownFields()
+	var wire strictCreateWireClaims
+	if err := dec.Decode(&wire); err != nil || dec.More() {
+		return CreateStepupClaims{}, ErrStepupRequired
+	}
+	if wire.V == nil || wire.Operation == nil ||
+		wire.SessionID == nil || wire.WorkspaceID == nil || wire.TargetPaneID == nil ||
+		wire.Mode == nil || wire.Cwd == nil || wire.Command == nil || *wire.Command == nil ||
+		wire.PrincipalRef == nil || wire.ClientSessionID == nil ||
+		wire.Origin == nil || wire.IssuedAt == nil || wire.ExpiresAt == nil || wire.Nonce == nil {
+		return CreateStepupClaims{}, ErrStepupRequired
+	}
+	if *wire.Operation != OperationPaneCreate {
+		return CreateStepupClaims{}, ErrStepupRequired
+	}
+
+	claims := CreateStepupClaims{
+		V:               *wire.V,
+		Operation:       *wire.Operation,
+		SessionID:       *wire.SessionID,
+		WorkspaceID:     *wire.WorkspaceID,
+		TargetPaneID:    *wire.TargetPaneID,
+		Mode:            *wire.Mode,
+		Cwd:             *wire.Cwd,
+		Command:         append([]string{}, (*wire.Command)...),
+		PrincipalRef:    *wire.PrincipalRef,
+		ClientSessionID: *wire.ClientSessionID,
+		Origin:          *wire.Origin,
+		IssuedAt:        *wire.IssuedAt,
+		ExpiresAt:       *wire.ExpiresAt,
+		Nonce:           *wire.Nonce,
+	}
+
+	expectedCmd := p.ExpectedCommand
+	if expectedCmd == nil {
+		expectedCmd = []string{}
+	}
+	if claims.SessionID == "" || claims.SessionID != p.ExpectedSessionID ||
+		claims.WorkspaceID != p.ExpectedWorkspaceID ||
+		claims.TargetPaneID != p.ExpectedTargetPaneID ||
+		claims.Mode == "" || claims.Mode != p.ExpectedMode ||
+		claims.Cwd != p.ExpectedCwd ||
+		!slices.Equal(claims.Command, expectedCmd) {
+		return CreateStepupClaims{}, ErrStepupRequired
+	}
+
+	nowUnix, err := v.verifyCommonClaims(
+		claims.V,
+		claims.PrincipalRef,
+		claims.ClientSessionID,
+		claims.Nonce,
+		claims.Origin,
+		claims.IssuedAt,
+		claims.ExpiresAt,
+		p.HeaderPrincipalRef,
+		p.HeaderOrigin,
+		p.RemoteTerminalEnabled,
+	)
+	if err != nil {
+		return CreateStepupClaims{}, err
+	}
+
+	if p.DeferNonceConsume {
+		if v.isNonceConsumed(claims.Nonce, nowUnix) {
+			return CreateStepupClaims{}, ErrStepupRequired
+		}
+		return claims, nil
+	}
+	if err := v.ConsumeNonce(claims.Nonce, claims.ExpiresAt); err != nil {
+		return CreateStepupClaims{}, err
+	}
+	return claims, nil
+}
+
+func (v *Verifier) isNonceConsumed(nonce string, nowUnix int64) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for k, exp := range v.consumedNonces {
+		if exp <= nowUnix {
+			delete(v.consumedNonces, k)
+		}
+	}
+	_, exists := v.consumedNonces[nonce]
+	return exists
+}
+
+// ConsumeNonce atomically records nonce in memory until expiresAt (lazily pruning expired entries with zero disk persistence).
+func (v *Verifier) ConsumeNonce(nonce string, expiresAt int64) error {
+	nowUnix := v.clock.Now().Unix()
+	if nowUnix >= expiresAt {
+		return ErrStepupExpired
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for k, exp := range v.consumedNonces {
+		if exp <= nowUnix {
+			delete(v.consumedNonces, k)
+		}
+	}
+	if _, exists := v.consumedNonces[nonce]; exists {
+		return ErrStepupRequired
+	}
+	v.consumedNonces[nonce] = expiresAt
+	return nil
+}
+
+// SignToken mints an airlock.stepup/v1 takeover token using a 32-byte stepup.key.
 func SignToken(key []byte, claims StepupClaims) (string, error) {
+	return signPayloadJSON(key, claims)
+}
+
+// SignCreateToken mints an airlock.stepup/v1 pane.create token using a 32-byte stepup.key.
+func SignCreateToken(key []byte, claims CreateStepupClaims) (string, error) {
+	if claims.Command == nil {
+		claims.Command = []string{}
+	}
+	return signPayloadJSON(key, claims)
+}
+
+func signPayloadJSON(key []byte, claims any) (string, error) {
 	if len(key) != StepupKeySize {
 		return "", ErrInvalidStepupKey
 	}

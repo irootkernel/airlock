@@ -19,7 +19,7 @@ import (
 )
 
 // Version is the semantic version reported by airlock version surfaces (bare SemVer without leading 'v').
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 // DaemonProbeResult describes a non-mutating read-only liveness check of the local UDS daemon.
 type DaemonProbeResult struct {
@@ -383,7 +383,7 @@ func buildDoctorReport(opts Options) tide.DoctorReport {
 			tide.DoctorCheck{
 				ID:      "herdr.cli_probe",
 				Status:  "pass",
-				Summary: "hc runtime optional when stopped",
+				Summary: "herdr/hc runtime optional when stopped",
 			},
 		)
 		remediation = append(remediation, "Set AIRLOCK_HOME to a canonical absolute path under 103 bytes for run/airlock.sock.")
@@ -440,28 +440,50 @@ func buildDoctorReport(opts Options) tide.DoctorReport {
 		}
 	}
 
+	herdrName := opts.Getenv("AIRLOCK_HERDR_BIN")
+	if herdrName == "" {
+		herdrName = "herdr"
+	}
 	hcName := opts.Getenv("AIRLOCK_HC_BIN")
 	if hcName == "" {
 		hcName = "hc"
 	}
-	if resolvedHC, err := opts.LookPath(hcName); err == nil && resolvedHC != "" {
+	resolvedHerdr, errHerdr := opts.LookPath(herdrName)
+	hasHerdr := errHerdr == nil && resolvedHerdr != ""
+	resolvedHC, errHC := opts.LookPath(hcName)
+	hasHC := errHC == nil && resolvedHC != ""
+
+	switch {
+	case hasHerdr && hasHC:
 		checks = append(checks, tide.DoctorCheck{
 			ID:      "herdr.cli_probe",
 			Status:  "pass",
-			Summary: "hc CLI located (non-starting probe)",
+			Summary: "herdr and hc CLIs located (non-starting dual-runtime probe)",
 		})
-	} else if serviceState == "running" {
+	case hasHerdr:
+		checks = append(checks, tide.DoctorCheck{
+			ID:      "herdr.cli_probe",
+			Status:  "pass",
+			Summary: "herdr CLI located (non-starting probe; hc optional)",
+		})
+	case hasHC:
+		checks = append(checks, tide.DoctorCheck{
+			ID:      "herdr.cli_probe",
+			Status:  "pass",
+			Summary: "hc CLI located (non-starting probe; herdr optional)",
+		})
+	case serviceState == "running":
 		checks = append(checks, tide.DoctorCheck{
 			ID:      "herdr.cli_probe",
 			Status:  "warn",
-			Summary: "daemon is running while hc CLI is not on PATH (pane endpoints will return 503 HERDR_UNAVAILABLE)",
+			Summary: "daemon is running while neither herdr nor hc CLI is on PATH (pane endpoints will return 503 HERDR_UNAVAILABLE)",
 		})
-		remediation = append(remediation, "Install herdr-core ('hc') on PATH or set AIRLOCK_HC_BIN before restarting airlock.")
-	} else {
+		remediation = append(remediation, "Install 'herdr' or 'hc' on PATH (or set AIRLOCK_HERDR_BIN / AIRLOCK_HC_BIN) before restarting airlock.")
+	default:
 		checks = append(checks, tide.DoctorCheck{
 			ID:      "herdr.cli_probe",
 			Status:  "pass",
-			Summary: "hc runtime optional when stopped (or compatible when present)",
+			Summary: "herdr/hc runtime optional when stopped (or compatible when present)",
 		})
 	}
 

@@ -2,4 +2,4 @@
 package tide
 
 // UseAirlockTreeDigest is the build-embedded tide-tree-sha256/v1 digest of skills/use-airlock.
-const UseAirlockTreeDigest = "tide-tree-sha256/v1:34055ca191db9acf9c0ac2a06c90cf02e88d57ad0074ee370390ca90e03b62b9"
+const UseAirlockTreeDigest = "tide-tree-sha256/v1:4790ee2659122a61569d278b7f782407746556b14ddd28cc8605270f90f17d90"

@@ -35,7 +35,7 @@ Epic status is independent of child task status. Completing every child task doe
 | EPIC-004 | Finalize paired use-airlock skill, UDS/fake-hc qualification, and v0.1.0 release readiness | Completed |
 | EPIC-005 | Remove workspace_roots gate, reconcile hc 0.1.23+ runtime compatibility, and introduce canonical multi-runtime pane addressing | Completed |
 | EPIC-006 | Implement non-destructive herdr-tui (0.9.5+) multi-session, workspace, tab, and pane adapter | Completed |
-| EPIC-007 | Expose workspaces.list hierarchy discovery and stepup.key-verified user pane.create across herdr-tui and herdr-core | Planned |
+| EPIC-007 | Expose workspaces.list hierarchy discovery and stepup.key-verified user pane.create across herdr-tui and herdr-core | Completed |
 
 ## EPIC-000: Independent Tasks
 
@@ -154,7 +154,7 @@ Add a non-destructive `herdr-tui` (`herdr 0.9.5+`, protocol 22, `AIRLOCK_HERDR_B
 
 ## EPIC-007: Expose workspaces.list Hierarchy Discovery and stepup.key-Verified User pane.create Across herdr-tui and herdr-core
 
-**Status:** `Planned`
+**Status:** `Completed`
 
 **Target Release:** `v0.2.0`
 
@@ -166,5 +166,5 @@ Extend Airlock's strictly user-only (`Aquarium-Actor: user`) Gul `I1`/`I3` UDS s
 
 | Task | Title | Summary | Status | Depends On |
 | --- | --- | --- | --- | --- |
-| TASK-017 | Extend `airlock.stepup/v1` HMAC verifier and `takeover-audit.jsonl` for user-only `pane.create` target binding | Add `VerifyCreate` enforcing `operation == "pane.create"` bound 1:1 to `(session_id, workspace_id, target_pane_id, mode, cwd, command)` within the `<= 300s` TTL ceiling with in-memory one-time `nonce` consumption, rejecting cross-operation or mismatched-field replay, preserving `Aquarium-Actor: user` exclusivity, and logging redacted `pane_created` events to `takeover-audit.jsonl`. | Planned | TASK-014; TASK-016 |
-| TASK-018 | Serve `workspaces.list`, filtered `panes.list`, and `pane.create` UDS operations, update `doctor`/`context`/skill, and pass `tide check` | Expose `GET /api/v1/workspaces`, `?runtime=&session_id=&workspace_id=` on `GET /api/v1/panes`, and `POST /api/v1/panes` (`idempotency: "none"` with anchored `cwd` inheritance & canonical directory validation; reconcile lost responses via `sessions.list`/`panes.list`), update `AQCB` digest, dual-runtime `airlock doctor` & `airlock context`, `README*.md`, and `skills/use-airlock` (`make gen`), and pass `make test` + `make test-deploy`. | Planned | TASK-017 |
+| TASK-017 | Extend `airlock.stepup/v1` HMAC verifier and `takeover-audit.jsonl` for user-only `pane.create` target binding | Add `VerifyCreate` enforcing `operation == "pane.create"` bound 1:1 to `(session_id, workspace_id, target_pane_id, mode, cwd, command)` within the `<= 300s` TTL ceiling with in-memory one-time `nonce` consumption, rejecting cross-operation or mismatched-field replay, preserving `Aquarium-Actor: user` exclusivity, and logging redacted `pane_created` events to `takeover-audit.jsonl`. | Completed | TASK-014; TASK-016 |
+| TASK-018 | Serve `workspaces.list`, filtered `panes.list`, and `pane.create` UDS operations, update `doctor`/`context`/skill, and pass `tide check` | Expose `GET /api/v1/workspaces`, `?runtime=&session_id=&workspace_id=` on `GET /api/v1/panes`, and `POST /api/v1/panes` (`idempotency: "none"` with anchored `cwd` inheritance & canonical directory validation; reconcile lost responses via `sessions.list`/`panes.list`), update `AQCB` digest, dual-runtime `airlock doctor` & `airlock context`, `README*.md`, and `skills/use-airlock` (`make gen`), and pass `make test` + `make test-deploy`. | Completed | TASK-017 |

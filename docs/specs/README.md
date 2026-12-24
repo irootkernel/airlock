@@ -5,7 +5,7 @@ This directory owns the maintainer-facing specifications for Airlock's Aquarium 
 ## Implementation Status (`v0.1.0` Shipped Baseline & `v0.2.0` Adopted Extensions)
 
 - **`v0.1.0` baseline (`EPIC-001`–`EPIC-004`, `Completed`):** Implemented across `cmd/airlock`, `internal/{cli,config,daemon,herdr,security,tide,uds}`, and `skills/use-airlock` and verified by `make test` and `make test-deploy`.
-- **`v0.2.0` dual-runtime & user pane-creation contracts (`EPIC-005`–`EPIC-007`, `Planned` in [`docs/roadmap/README.md`](../roadmap/README.md)):** Normative contracts for `workspace_roots` removal, canonical `<runtime>:<session>:...` addressing, `hc 0.1.23+` live compatibility (`foreground.cwd`, `hc keys` + `hc send --force`, `422 TARGET_INCOMPATIBLE` resize), `herdr-tui` (`0.9.5+`) multi-session/workspace discovery (`rk-aquarium`, `rk-product`), `workspaces.list`, and `stepup.key`-verified user `pane.create` are specified below as the authoritative implementation target for `EPIC-005`–`EPIC-007`.
+- **`v0.2.0` dual-runtime & user pane-creation contracts (`EPIC-005`–`EPIC-007`, `Completed` in [`docs/roadmap/README.md`](../roadmap/README.md)):** Normative contracts for `workspace_roots` removal, canonical `<runtime>:<session>:...` addressing, `hc 0.1.23+` live compatibility (`foreground.cwd`, `hc keys` + `hc send --force`, `422 TARGET_INCOMPATIBLE` resize), `herdr-tui` (`0.9.5+`) multi-session/workspace discovery (`rk-aquarium`, `rk-product`), `workspaces.list`, and `stepup.key`-verified user `pane.create` implemented across `internal/{cli,config,herdr,security,uds}` and `skills/use-airlock`.
 
 ## Detailed Specifications
 

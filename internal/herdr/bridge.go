@@ -461,6 +461,11 @@ func (b *Bridge) CreatePane(ctx context.Context, params CreatePaneParams) (PaneS
 	if !ok {
 		return PaneSummary{}, ErrTargetIncompatible
 	}
+	if params.BeforeSpawn != nil {
+		if err := params.BeforeSpawn(); err != nil {
+			return PaneSummary{}, err
+		}
+	}
 	created, createErr := creator.CreateTerminal(ctx, resolvedCwd, params.Name, params.Command)
 	if createErr != nil {
 		return PaneSummary{}, createErr

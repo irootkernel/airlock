@@ -29,6 +29,7 @@ type CreatePaneParams struct {
 	Cwd          string
 	Name         string
 	Command      []string
+	BeforeSpawn  func() error
 }
 
 // RuntimeBackend abstracts one non-destructive herdr runtime adapter (herdr-tui or herdr-core).

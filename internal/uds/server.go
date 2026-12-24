@@ -12,16 +12,18 @@ import (
 
 	"airlock/internal/config"
 	"airlock/internal/herdr"
+	"airlock/internal/security"
 	"airlock/internal/tide"
 )
 
-// TakeoverController abstracts step-up HMAC lease management.
+// TakeoverController abstracts step-up HMAC lease and user pane-creation verification.
 type TakeoverController interface {
 	LookupState(paneID string, paneGeneration uint64) herdr.TakeoverState
 	HandleAcquire(ctx context.Context, pane herdr.PaneSummary, headers RequestHeaders, body []byte, remoteEnabled bool) (any, *APIError)
 	HandleRelease(ctx context.Context, paneID string, headers RequestHeaders, body []byte) (any, *APIError)
 	HandleInput(ctx context.Context, pane herdr.PaneSummary, headers RequestHeaders, body []byte, remoteEnabled bool, sendFn func([]byte) error) (any, *APIError)
 	HandleResize(ctx context.Context, pane herdr.PaneSummary, headers RequestHeaders, body []byte, remoteEnabled bool, resizeFn func(cols, rows int) error) (any, *APIError)
+	HandleCreate(ctx context.Context, headers RequestHeaders, body []byte, remoteEnabled bool, createFn func(herdr.CreatePaneParams) (herdr.PaneSummary, error)) (any, *APIError)
 	FlushIncompatible(ctx context.Context, cfg config.Config, isPaneAllowed func(paneID string) bool)
 	Close() error
 }
@@ -64,7 +66,7 @@ type Server struct {
 func NewServer(opts ServerOptions) *Server {
 	toolVer := strings.TrimPrefix(opts.ToolVersion, "v")
 	if toolVer == "" {
-		toolVer = "0.1.0"
+		toolVer = "0.2.0"
 	}
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -161,7 +163,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "/api/v1/sessions":
 		s.handleSessionsList(w, r)
 		return
+	case path == "/api/v1/workspaces":
+		s.handleWorkspacesList(w, r)
+		return
 	case path == "/api/v1/panes":
+		if r.Method == http.MethodPost {
+			s.handlePaneCreate(w, r)
+			return
+		}
 		s.handlePanesList(w, r)
 		return
 	case path == "/api/v1/service/reload":
@@ -210,6 +219,43 @@ func (s *Server) handleSessionsList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeEnvelopeData(w, r.Method, map[string]any{"sessions": sessions}, hdr.RequestID)
+}
+
+func (s *Server) handleWorkspacesList(w http.ResponseWriter, r *http.Request) {
+	cfg := s.currentConfig()
+	hdr, apiErr := ParseAquariumHeaders(r, cfg.RemoteTerminalEnabled, true)
+	if apiErr != nil {
+		writeEnvelopeAPIError(w, apiErr, hdr.RequestID)
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeEnvelopeAPIError(w, invalidReq("workspaces.list requires GET"), hdr.RequestID)
+		return
+	}
+
+	q := r.URL.Query()
+	filterRuntime := q.Get("runtime")
+	if !herdr.IsValidRuntimeFilter(filterRuntime) {
+		writeEnvelopeAPIError(w, invalidReq("invalid runtime query parameter"), hdr.RequestID)
+		return
+	}
+	filterSession := q.Get("session_id")
+	if filterSession != "" {
+		if _, _, err := herdr.ParseSessionID(filterSession); err != nil {
+			writeEnvelopeAPIError(w, invalidReq("invalid session_id query parameter"), hdr.RequestID)
+			return
+		}
+	}
+
+	workspaces, err := s.router.ListWorkspaces(r.Context(), herdr.WorkspaceFilter{
+		Runtime:   filterRuntime,
+		SessionID: filterSession,
+	})
+	if err != nil {
+		writeHerdrError(w, err, hdr.RequestID)
+		return
+	}
+	writeEnvelopeData(w, r.Method, map[string]any{"workspaces": workspaces}, hdr.RequestID)
 }
 
 func (s *Server) handlePanesList(w http.ResponseWriter, r *http.Request) {
@@ -267,6 +313,39 @@ func (s *Server) handlePanesList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeEnvelopeData(w, r.Method, map[string]any{"panes": panes}, hdr.RequestID)
+}
+
+func (s *Server) handlePaneCreate(w http.ResponseWriter, r *http.Request) {
+	cfg := s.currentConfig()
+	hdr, apiErr := ParseAquariumHeaders(r, cfg.RemoteTerminalEnabled, true)
+	if apiErr != nil {
+		writeEnvelopeAPIError(w, apiErr, hdr.RequestID)
+		return
+	}
+	if s.takeover == nil {
+		writeEnvelopeAPIError(w, &APIError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       "STEPUP_REQUIRED",
+			Message:    "step-up verifier is not configured",
+			Retryable:  false,
+		}, hdr.RequestID)
+		return
+	}
+
+	body, readErr := readBoundedJSONBody(r.Body, 32*1024)
+	if readErr != nil {
+		writeEnvelopeAPIError(w, invalidReq(readErr.Error()), hdr.RequestID)
+		return
+	}
+
+	data, createAPIErr := s.takeover.HandleCreate(r.Context(), hdr, body, cfg.RemoteTerminalEnabled, func(params herdr.CreatePaneParams) (herdr.PaneSummary, error) {
+		return s.router.CreatePane(r.Context(), params)
+	})
+	if createAPIErr != nil {
+		writeEnvelopeAPIError(w, createAPIErr, hdr.RequestID)
+		return
+	}
+	writeEnvelopeData(w, r.Method, data, hdr.RequestID)
 }
 
 func (s *Server) handlePaneSubroute(w http.ResponseWriter, r *http.Request, tail string) {
@@ -513,6 +592,8 @@ func readBoundedJSONBody(body io.ReadCloser, maxBytes int64) ([]byte, error) {
 
 func mapHerdrError(err error) *APIError {
 	switch {
+	case errors.Is(err, security.ErrStepupRequired), errors.Is(err, security.ErrStepupExpired), errors.Is(err, security.ErrRemoteTerminalDisabled):
+		return mapSecurityError(err)
 	case errors.Is(err, herdr.ErrUnavailable):
 		return &APIError{
 			HTTPStatus: http.StatusServiceUnavailable,

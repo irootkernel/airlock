@@ -193,7 +193,7 @@ var _ = Describe("Gul Rev 1.7.0 I1/I2/I3 UDS protocol handlers (in-memory)", fun
 		}
 		Expect(json.Unmarshal(recOps.Body.Bytes(), &ops)).To(Succeed())
 		Expect(ops.Schema).To(Equal("aquarium.operation-manifest/v1"))
-		Expect(ops.Operations).To(HaveLen(9))
+		Expect(ops.Operations).To(HaveLen(11))
 
 		allowedClasses := map[string]bool{
 			"read": true, "read_with_effect": true, "action": true,

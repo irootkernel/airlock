@@ -27,6 +27,7 @@ type recordingHerdrClient struct {
 	sentInputs  [][]byte
 	resizes     [][2]int
 	resizeError error
+	createdRuns int
 }
 
 func (r *recordingHerdrClient) SendInput(_ context.Context, _ string, data []byte) error {
@@ -42,7 +43,78 @@ func (r *recordingHerdrClient) ResizeTerminal(_ context.Context, _ string, cols,
 	return nil
 }
 
-var _ = Describe("UDS Step-Up HMAC takeover endpoints, 422 resize handling, and service.reload lease flushing", func() {
+func (r *recordingHerdrClient) CreateTerminal(_ context.Context, cwd, name string, command []string) (herdr.RawTerminal, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.createdRuns++
+	addr := fmt.Sprintf("t%d", 10+r.createdRuns)
+	if name == "" {
+		name = addr
+	}
+	term := herdr.RawTerminal{
+		Address:          addr,
+		Name:             name,
+		State:            "live",
+		CreatedMs:        1798000010000,
+		ProgramStartedMs: 1798000010100,
+		Cwd:              cwd,
+		Foreground:       &herdr.RawForeground{Cwd: cwd, Argv: command},
+	}
+	r.terminals = append(r.terminals, term)
+	return term, nil
+}
+
+type stubUDSCreateTUIClient struct {
+	sessions   []herdr.TUISessionEntry
+	snapshots  map[string]herdr.TUISessionSnapshot
+	createdCnt int
+}
+
+func (s *stubUDSCreateTUIClient) ListSessions(context.Context) ([]herdr.TUISessionEntry, error) {
+	return s.sessions, nil
+}
+
+func (s *stubUDSCreateTUIClient) Snapshot(_ context.Context, name string) (herdr.TUISessionSnapshot, error) {
+	snap, ok := s.snapshots[name]
+	if !ok {
+		return herdr.TUISessionSnapshot{}, herdr.ErrSessionNotFound
+	}
+	return snap, nil
+}
+
+func (s *stubUDSCreateTUIClient) ReadScrollback(context.Context, string, string, int) ([]string, error) {
+	return nil, nil
+}
+
+func (s *stubUDSCreateTUIClient) SendInput(context.Context, string, string, []byte) error {
+	return nil
+}
+
+func (s *stubUDSCreateTUIClient) ResizePane(context.Context, string, string, int, int) error {
+	return nil
+}
+
+func (s *stubUDSCreateTUIClient) CreatePane(_ context.Context, req herdr.TUICreateRequest) (string, error) {
+	s.createdCnt++
+	snap := s.snapshots[req.SessionName]
+	newID := fmt.Sprintf("%s:p%d", req.LocalWorkspaceID, len(snap.Panes)+1)
+	name := req.Name
+	if name == "" {
+		name = newID
+	}
+	snap.Panes = append(snap.Panes, herdr.TUIPaneInfo{
+		ID:            newID,
+		WorkspaceID:   req.LocalWorkspaceID,
+		TabID:         req.LocalWorkspaceID + ":t1",
+		Name:          name,
+		Cwd:           req.Cwd,
+		ForegroundCwd: req.Cwd,
+	})
+	s.snapshots[req.SessionName] = snap
+	return newID, nil
+}
+
+var _ = Describe("UDS Step-Up HMAC takeover, workspaces.list, filtered panes.list, and user pane.create endpoints", func() {
 	It("enforces cryptographic stepup_token over advisory headers, relays input, returns 422 TARGET_INCOMPATIBLE on unsupported core resize, and revokes on expiry", func() {
 		t0 := time.Unix(1798000000, 0).UTC()
 		clock := security.NewManualClock(t0)
@@ -81,12 +153,11 @@ var _ = Describe("UDS Step-Up HMAC takeover endpoints, 422 resize handling, and 
 		})
 		Expect(err).NotTo(HaveOccurred())
 
-		builder := uds.NewDaemonHandlerBuilder("0.1.0", nil, nil, clock, bridge)
+		builder := uds.NewDaemonHandlerBuilder("0.2.0", nil, nil, clock, bridge)
 		handler, closer, err := builder(paths, "550e8400-e29b-41d4-a716-446655440000", key, config.DefaultConfig())
 		Expect(err).NotTo(HaveOccurred())
 		defer func() { _ = closer.Close() }()
 
-		// 1. Advisory Aquarium-Auth-Strength: step-up header WITHOUT cryptographic stepup_token is rejected (403 STEPUP_REQUIRED).
 		recNoTok := httptest.NewRecorder()
 		reqNoTok := httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/panes/"+canonicalID+"/takeover",
 			strings.NewReader(fmt.Sprintf(`{"pane_generation":%d,"stepup_token":""}`, liveGen)))
@@ -95,7 +166,6 @@ var _ = Describe("UDS Step-Up HMAC takeover endpoints, 422 resize handling, and 
 		Expect(recNoTok.Code).To(Equal(http.StatusForbidden))
 		Expect(recNoTok.Body.String()).To(ContainSubstring(`"STEPUP_REQUIRED"`))
 
-		// 2. Acquire valid lease on canonical core:default:t3.
 		tok, err := security.SignToken(key, security.StepupClaims{
 			V:               1,
 			PaneID:          canonicalID,
@@ -128,7 +198,6 @@ var _ = Describe("UDS Step-Up HMAC takeover endpoints, 422 resize handling, and 
 		leaseID := acqEnv.Data.LeaseID
 		Expect(leaseID).To(HavePrefix("lease_"))
 
-		// Verify tether advisory read-only lock check works on both canonical core:default:t3 and legacy bare t3!
 		for _, lookupID := range []string{canonicalID, "t3"} {
 			recLock := httptest.NewRecorder()
 			reqLock := httptest.NewRequest(http.MethodGet, "http://localhost/api/v1/panes/"+lookupID, nil)
@@ -137,7 +206,6 @@ var _ = Describe("UDS Step-Up HMAC takeover endpoints, 422 resize handling, and 
 			Expect(recLock.Body.String()).To(ContainSubstring(`"locked":true`))
 		}
 
-		// 3. Relay input under active lease, and verify core:* resize returns 422 TARGET_INCOMPATIBLE.
 		secretCommand := "yes --approve-tool\n"
 		dataB64 := base64.StdEncoding.EncodeToString([]byte(secretCommand))
 		recIn := httptest.NewRecorder()
@@ -155,7 +223,6 @@ var _ = Describe("UDS Step-Up HMAC takeover endpoints, 422 resize handling, and 
 		Expect(recRsz.Code).To(Equal(http.StatusUnprocessableEntity), recRsz.Body.String())
 		Expect(recRsz.Body.String()).To(ContainSubstring(`"TARGET_INCOMPATIBLE"`))
 
-		// 4. Advance virtual clock 300s -> input immediately rejected with 403 STEPUP_EXPIRED, zero extra bytes sent to hc.
 		clock.Advance(300 * time.Second)
 		recExpired := httptest.NewRecorder()
 		reqExpired := httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/panes/"+canonicalID+"/input",
@@ -165,7 +232,6 @@ var _ = Describe("UDS Step-Up HMAC takeover endpoints, 422 resize handling, and 
 		Expect(recExpired.Body.String()).To(ContainSubstring(`"STEPUP_EXPIRED"`))
 		Expect(hcClient.sentInputs).To(HaveLen(1))
 
-		// 5. service.reload rejects remote origin unconditionally even when remote_terminal_enabled is true.
 		Expect(config.InitConfig(paths)).To(Succeed())
 		Expect(os.WriteFile(paths.ConfigFile, []byte("remote_terminal_enabled: true\n"), 0o600)).To(Succeed())
 
@@ -182,12 +248,209 @@ var _ = Describe("UDS Step-Up HMAC takeover endpoints, 422 resize handling, and 
 		Expect(recReloadRemote.Code).To(Equal(http.StatusForbidden))
 		Expect(recReloadRemote.Body.String()).To(ContainSubstring(`"REMOTE_TERMINAL_DISABLED"`))
 
-		// 6. Verify takeover-audit.jsonl never contains typed characters or base64 data.
 		auditBytes, err := os.ReadFile(paths.AuditLogPath)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(string(auditBytes)).NotTo(ContainSubstring("approve-tool"))
 		Expect(string(auditBytes)).NotTo(ContainSubstring(dataB64))
 		Expect(string(auditBytes)).NotTo(ContainSubstring(tok))
 		Expect(string(auditBytes)).To(ContainSubstring(fmt.Sprintf(`"byte_count":%d`, len(secretCommand))))
+	})
+
+	It("serves workspaces.list, filtered panes.list, and stepup.key-verified pane.create across herdr-tui and herdr-core", func() {
+		t0 := time.Unix(1798000000, 0).UTC()
+		clock := security.NewManualClock(t0)
+		key := bytes.Repeat([]byte{0x6b}, security.StepupKeySize)
+
+		tmpBase, err := os.MkdirTemp("/tmp", "al-cr-*")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(tmpBase) })
+
+		realRepoDir := filepath.Join(tmpBase, "repo")
+		Expect(os.MkdirAll(realRepoDir, 0o700)).To(Succeed())
+
+		tuiClient := &stubUDSCreateTUIClient{
+			sessions: []herdr.TUISessionEntry{
+				{Name: "rk-aquarium", Running: true, PID: 41200, Version: "0.9.5", Protocol: 22},
+			},
+			snapshots: map[string]herdr.TUISessionSnapshot{
+				"rk-aquarium": {
+					Workspaces: []herdr.TUIWorkspaceInfo{
+						{ID: "w1", Name: "airlock", Cwd: realRepoDir},
+					},
+					Tabs: []herdr.TUITabInfo{
+						{ID: "w1:t1", WorkspaceID: "w1", Name: "main", Focused: true, PaneIDs: []string{"w1:p1"}},
+					},
+					Panes: []herdr.TUIPaneInfo{
+						{ID: "w1:p1", WorkspaceID: "w1", TabID: "w1:t1", Name: "worker-1", Cwd: realRepoDir},
+					},
+				},
+			},
+		}
+		coreClient := &recordingHerdrClient{
+			memHerdrClient: memHerdrClient{
+				running: true,
+				core:    herdr.CoreInfo{ID: "core_default", PID: 555, Version: "0.1.23"},
+				terminals: []herdr.RawTerminal{
+					{
+						Address:          "t3",
+						Name:             "bg-1",
+						State:            "live",
+						CreatedMs:        1798000000000,
+						ProgramStartedMs: 1798000000500,
+						Cwd:              realRepoDir,
+					},
+				},
+			},
+		}
+
+		tuiBridge := herdr.NewTUIBridge(tuiClient, emptyGitResolver{}, nil, clock.Now)
+		coreBridge := herdr.NewBridge(coreClient, emptyGitResolver{}, nil, clock.Now)
+		router := herdr.NewRuntimeRouter(tuiBridge, coreBridge)
+
+		paths, err := config.ResolvePaths(func(k string) string {
+			if k == "AIRLOCK_HOME" {
+				return filepath.Join(tmpBase, "home")
+			}
+			return ""
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		builder := uds.NewDaemonRouterHandlerBuilder("0.2.0", nil, nil, clock, router, nil)
+		handler, closer, err := builder(paths, "550e8400-e29b-41d4-a716-446655440000", key, config.DefaultConfig())
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { _ = closer.Close() }()
+
+		// 1. GET /api/v1/workspaces and filtered GET /api/v1/panes.
+		recWS := httptest.NewRecorder()
+		handler.ServeHTTP(recWS, httptest.NewRequest(http.MethodGet, "http://localhost/api/v1/workspaces?session_id=tui:rk-aquarium", nil))
+		Expect(recWS.Code).To(Equal(http.StatusOK))
+		Expect(recWS.Body.String()).To(ContainSubstring(`"workspace_id":"tui:rk-aquarium:w1"`))
+
+		recPanes := httptest.NewRecorder()
+		handler.ServeHTTP(recPanes, httptest.NewRequest(http.MethodGet, "http://localhost/api/v1/panes?runtime=herdr-tui&workspace_id=tui:rk-aquarium:w1", nil))
+		Expect(recPanes.Code).To(Equal(http.StatusOK))
+		Expect(recPanes.Body.String()).To(ContainSubstring(`"pane_id":"tui:rk-aquarium:w1:p1"`))
+		Expect(recPanes.Body.String()).NotTo(ContainSubstring(`"core:default:t3"`))
+
+		// 2. Aquarium-Actor: agent is rejected unconditionally with 400 INVALID_REQUEST.
+		recAgent := httptest.NewRecorder()
+		reqAgent := httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/panes", strings.NewReader(`{}`))
+		reqAgent.Header.Set("Aquarium-Actor", "agent")
+		handler.ServeHTTP(recAgent, reqAgent)
+		Expect(recAgent.Code).To(Equal(http.StatusBadRequest))
+
+		// 3. Unanchored cwd == "" (both workspace_id and target_pane_id empty) is rejected with 400 INVALID_REQUEST.
+		unanchoredTok, _ := security.SignCreateToken(key, security.CreateStepupClaims{
+			V:               1,
+			Operation:       security.OperationPaneCreate,
+			SessionID:       "tui:rk-aquarium",
+			WorkspaceID:     "",
+			TargetPaneID:    "",
+			Mode:            "split-right",
+			Cwd:             "",
+			Command:         []string{},
+			PrincipalRef:    "gul-session:7f3c0d1e9a2b4c5d",
+			ClientSessionID: "cs_0193df987c204a91",
+			Origin:          "local",
+			IssuedAt:        t0.Unix(),
+			ExpiresAt:       t0.Unix() + 300,
+			Nonce:           "nonce_unanchored_0123456789ab",
+		})
+		recUnanchored := httptest.NewRecorder()
+		handler.ServeHTTP(recUnanchored, httptest.NewRequest(
+			http.MethodPost,
+			"http://localhost/api/v1/panes",
+			strings.NewReader(fmt.Sprintf(`{"session_id":"tui:rk-aquarium","stepup_token":%q}`, unanchoredTok)),
+		))
+		Expect(recUnanchored.Code).To(Equal(http.StatusBadRequest))
+
+		// 4. Layout mode on herdr-core returns 422 TARGET_INCOMPATIBLE.
+		incompatTok, _ := security.SignCreateToken(key, security.CreateStepupClaims{
+			V:               1,
+			Operation:       security.OperationPaneCreate,
+			SessionID:       "core:default",
+			WorkspaceID:     "",
+			TargetPaneID:    "core:default:t3",
+			Mode:            "split-right",
+			Cwd:             "",
+			Command:         []string{},
+			PrincipalRef:    "gul-session:7f3c0d1e9a2b4c5d",
+			ClientSessionID: "cs_0193df987c204a91",
+			Origin:          "local",
+			IssuedAt:        t0.Unix(),
+			ExpiresAt:       t0.Unix() + 300,
+			Nonce:           "nonce_incompat_0123456789abcd",
+		})
+		recIncompat := httptest.NewRecorder()
+		handler.ServeHTTP(recIncompat, httptest.NewRequest(
+			http.MethodPost,
+			"http://localhost/api/v1/panes",
+			strings.NewReader(fmt.Sprintf(`{"session_id":"core:default","target_pane_id":"core:default:t3","mode":"split-right","stepup_token":%q}`, incompatTok)),
+		))
+		Expect(recIncompat.Code).To(Equal(http.StatusUnprocessableEntity))
+		Expect(recIncompat.Body.String()).To(ContainSubstring(`"TARGET_INCOMPATIBLE"`))
+
+		// 5. Valid anchored TUI pane.create succeeds once, logs redacted pane_created, and rejects replayed nonce with 403 STEPUP_REQUIRED!
+		validTUITok, _ := security.SignCreateToken(key, security.CreateStepupClaims{
+			V:               1,
+			Operation:       security.OperationPaneCreate,
+			SessionID:       "tui:rk-aquarium",
+			WorkspaceID:     "tui:rk-aquarium:w1",
+			TargetPaneID:    "tui:rk-aquarium:w1:p1",
+			Mode:            "split-right",
+			Cwd:             "",
+			Command:         []string{"zsh", "-c", "secret-arg"},
+			PrincipalRef:    "gul-session:7f3c0d1e9a2b4c5d",
+			ClientSessionID: "cs_0193df987c204a91",
+			Origin:          "local",
+			IssuedAt:        t0.Unix(),
+			ExpiresAt:       t0.Unix() + 300,
+			Nonce:           "nonce_valid_tui_0123456789abc",
+		})
+		createBody := fmt.Sprintf(
+			`{"session_id":"tui:rk-aquarium","workspace_id":"tui:rk-aquarium:w1","target_pane_id":"tui:rk-aquarium:w1:p1","mode":"split-right","name":"shell-2","command":["zsh","-c","secret-arg"],"stepup_token":%q}`,
+			validTUITok,
+		)
+		recCreate := httptest.NewRecorder()
+		handler.ServeHTTP(recCreate, httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/panes", strings.NewReader(createBody)))
+		Expect(recCreate.Code).To(Equal(http.StatusOK), recCreate.Body.String())
+		Expect(recCreate.Body.String()).To(ContainSubstring(`"pane_id":"tui:rk-aquarium:w1:p2"`))
+
+		recReplay := httptest.NewRecorder()
+		handler.ServeHTTP(recReplay, httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/panes", strings.NewReader(createBody)))
+		Expect(recReplay.Code).To(Equal(http.StatusForbidden))
+		Expect(recReplay.Body.String()).To(ContainSubstring(`"STEPUP_REQUIRED"`))
+
+		// 6. Valid anchored herdr-core background pane.create succeeds.
+		validCoreTok, _ := security.SignCreateToken(key, security.CreateStepupClaims{
+			V:               1,
+			Operation:       security.OperationPaneCreate,
+			SessionID:       "core:default",
+			WorkspaceID:     "",
+			TargetPaneID:    "core:default:t3",
+			Mode:            "background",
+			Cwd:             "",
+			Command:         []string{},
+			PrincipalRef:    "gul-session:7f3c0d1e9a2b4c5d",
+			ClientSessionID: "cs_0193df987c204a91",
+			Origin:          "local",
+			IssuedAt:        t0.Unix(),
+			ExpiresAt:       t0.Unix() + 300,
+			Nonce:           "nonce_valid_core_0123456789ab",
+		})
+		recCoreCreate := httptest.NewRecorder()
+		handler.ServeHTTP(recCoreCreate, httptest.NewRequest(
+			http.MethodPost,
+			"http://localhost/api/v1/panes",
+			strings.NewReader(fmt.Sprintf(`{"session_id":"core:default","target_pane_id":"core:default:t3","name":"bg-2","stepup_token":%q}`, validCoreTok)),
+		))
+		Expect(recCoreCreate.Code).To(Equal(http.StatusOK), recCoreCreate.Body.String())
+		Expect(recCoreCreate.Body.String()).To(ContainSubstring(`"pane_id":"core:default:t11"`))
+
+		auditRaw, err := os.ReadFile(paths.AuditLogPath)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(auditRaw)).To(ContainSubstring(`"event":"pane_created"`))
+		Expect(string(auditRaw)).NotTo(ContainSubstring("secret-arg"))
+		Expect(string(auditRaw)).NotTo(ContainSubstring(validTUITok))
 	})
 })

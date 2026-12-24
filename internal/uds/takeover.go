@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"airlock/internal/config"
@@ -214,6 +215,134 @@ func (a *SecurityTakeoverAdapter) HandleResize(
 	}, nil
 }
 
+// HandleCreate executes POST /api/v1/panes (pane.create) enforcing 1:1 6-field HMAC binding,
+// anchored cwd inheritance validation, one-time nonce consumption, and redacted pane_created audit logging.
+func (a *SecurityTakeoverAdapter) HandleCreate(
+	_ context.Context,
+	headers RequestHeaders,
+	body []byte,
+	remoteEnabled bool,
+	createFn func(herdr.CreatePaneParams) (herdr.PaneSummary, error),
+) (any, *APIError) {
+	var req struct {
+		SessionID    *string  `json:"session_id"`
+		WorkspaceID  string   `json:"workspace_id"`
+		TargetPaneID string   `json:"target_pane_id"`
+		Mode         string   `json:"mode"`
+		Cwd          string   `json:"cwd"`
+		Name         string   `json:"name"`
+		Command      []string `json:"command"`
+		StepupToken  *string  `json:"stepup_token"`
+	}
+	if err := decodeStrictJSON(body, &req); err != nil {
+		return nil, invalidReq("invalid pane.create JSON payload")
+	}
+	if req.SessionID == nil || *req.SessionID == "" {
+		return nil, invalidReq("session_id is required")
+	}
+	rt, _, sessErr := herdr.ParseSessionID(*req.SessionID)
+	if sessErr != nil {
+		return nil, invalidReq("invalid session_id")
+	}
+	if req.WorkspaceID != "" {
+		if _, _, _, err := herdr.ParseWorkspaceID(req.WorkspaceID); err != nil {
+			return nil, invalidReq("invalid workspace_id")
+		}
+	}
+	if req.TargetPaneID != "" {
+		if _, err := herdr.ParsePaneID(req.TargetPaneID); err != nil {
+			return nil, invalidReq("invalid target_pane_id")
+		}
+	}
+	if len(req.Name) > 128 || strings.HasPrefix(req.Name, "-") || hasControlChars(req.Name) {
+		return nil, invalidReq("invalid pane name")
+	}
+	if len(req.Command) > 64 {
+		return nil, invalidReq("command exceeds 64 arguments")
+	}
+	for _, arg := range req.Command {
+		if strings.ContainsRune(arg, 0) {
+			return nil, invalidReq("command contains NUL byte")
+		}
+	}
+
+	normalizedMode := req.Mode
+	if normalizedMode == "" {
+		if rt == herdr.RuntimeTUI {
+			normalizedMode = "split-right"
+		} else {
+			normalizedMode = "background"
+		}
+	}
+	switch normalizedMode {
+	case "split-right", "split-down", "new-tab", "new-workspace", "background":
+	default:
+		return nil, invalidReq("unsupported pane.create mode")
+	}
+
+	normalizedCmd := req.Command
+	if normalizedCmd == nil {
+		normalizedCmd = []string{}
+	}
+
+	if req.StepupToken == nil || *req.StepupToken == "" {
+		return nil, mapSecurityError(security.ErrStepupRequired)
+	}
+
+	claims, err := a.Manager.VerifyCreate(security.VerifyCreateParams{
+		Token:                 *req.StepupToken,
+		ExpectedSessionID:     *req.SessionID,
+		ExpectedWorkspaceID:   req.WorkspaceID,
+		ExpectedTargetPaneID:  req.TargetPaneID,
+		ExpectedMode:          normalizedMode,
+		ExpectedCwd:           req.Cwd,
+		ExpectedCommand:       normalizedCmd,
+		HeaderPrincipalRef:    headers.PrincipalRef,
+		HeaderOrigin:          headers.Origin,
+		RemoteTerminalEnabled: remoteEnabled,
+		DeferNonceConsume:     true,
+	})
+	if err != nil {
+		return nil, mapSecurityError(err)
+	}
+
+	createdPane, createErr := createFn(herdr.CreatePaneParams{
+		SessionID:    *req.SessionID,
+		WorkspaceID:  req.WorkspaceID,
+		TargetPaneID: req.TargetPaneID,
+		Mode:         normalizedMode,
+		Cwd:          req.Cwd,
+		Name:         req.Name,
+		Command:      normalizedCmd,
+		BeforeSpawn: func() error {
+			return a.Manager.ConsumeCreateNonce(claims.Nonce, claims.ExpiresAt)
+		},
+	})
+	if createErr != nil {
+		return nil, mapHerdrError(createErr)
+	}
+
+	_ = a.Manager.RecordPaneCreated(
+		createdPane.PaneID,
+		createdPane.PaneGeneration,
+		createdPane.SessionID,
+		claims.PrincipalRef,
+		claims.Origin,
+	)
+	return map[string]any{
+		"pane": createdPane,
+	}, nil
+}
+
+func hasControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // FlushIncompatible delegates policy-tightening lease revocation on service.reload.
 func (a *SecurityTakeoverAdapter) FlushIncompatible(_ context.Context, cfg config.Config, isPaneAllowed func(paneID string) bool) {
 	a.Manager.FlushIncompatible(cfg.RemoteTerminalEnabled, isPaneAllowed)
@@ -270,7 +399,7 @@ func mapSecurityError(err error) *APIError {
 		return &APIError{
 			HTTPStatus: http.StatusForbidden,
 			Code:       "STEPUP_REQUIRED",
-			Message:    "valid step-up HMAC token and active takeover lease required",
+			Message:    "valid step-up HMAC token required",
 			Retryable:  false,
 		}
 	}

@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -681,6 +682,66 @@ var _ = Describe("Local UDS daemon lifecycle, Gul I1/I3 bridge, multi-client rac
 		Expect(afterHerdr.Resizes).To(HaveLen(1))
 		Expect(afterHerdr.Resizes[0].Takeover).To(BeTrue())
 		Expect(afterHerdr.Resizes[0].Cols).To(Equal(140))
+
+		// Verify GET /api/v1/workspaces and user-only POST /api/v1/panes (pane.create --no-focus + one-time nonce).
+		wsResp, err := client.Get("http://localhost/api/v1/workspaces?session_id=tui:rk-aquarium")
+		Expect(err).NotTo(HaveOccurred())
+		var wsBody bytes.Buffer
+		_, _ = wsBody.ReadFrom(wsResp.Body)
+		_ = wsResp.Body.Close()
+		Expect(wsResp.StatusCode).To(Equal(http.StatusOK))
+		Expect(wsBody.String()).To(ContainSubstring(`"workspace_id":"tui:rk-aquarium:w1"`))
+
+		createTok, err := security.SignCreateToken(stepupKey, security.CreateStepupClaims{
+			V:               1,
+			Operation:       security.OperationPaneCreate,
+			SessionID:       "tui:rk-aquarium",
+			WorkspaceID:     "tui:rk-aquarium:w1",
+			TargetPaneID:    "tui:rk-aquarium:w1:p1",
+			Mode:            "split-right",
+			Cwd:             "",
+			Command:         []string{"zsh", "-l"},
+			PrincipalRef:    "gul-session:tui_operator_12345678",
+			ClientSessionID: "cs_tui_operator_01",
+			Origin:          "local",
+			IssuedAt:        nowUnix,
+			ExpiresAt:       nowUnix + 120,
+			Nonce:           "nonce_tui_create_0123456789abc",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		createPayload := fmt.Sprintf(
+			`{"session_id":"tui:rk-aquarium","workspace_id":"tui:rk-aquarium:w1","target_pane_id":"tui:rk-aquarium:w1:p1","mode":"split-right","name":"worker-2","command":["zsh","-l"],"stepup_token":%q}`,
+			createTok,
+		)
+		createResp, err := client.Post("http://localhost/api/v1/panes", "application/json", strings.NewReader(createPayload))
+		Expect(err).NotTo(HaveOccurred())
+		var createBuf bytes.Buffer
+		_, _ = createBuf.ReadFrom(createResp.Body)
+		_ = createResp.Body.Close()
+		Expect(createResp.StatusCode).To(Equal(http.StatusOK), createBuf.String())
+		Expect(createBuf.String()).To(ContainSubstring(`"pane_id":"tui:rk-aquarium:w1:p2"`))
+
+		// Replaying the consumed nonce must fail closed with 403 STEPUP_REQUIRED.
+		replayResp, err := client.Post("http://localhost/api/v1/panes", "application/json", strings.NewReader(createPayload))
+		Expect(err).NotTo(HaveOccurred())
+		_ = replayResp.Body.Close()
+		Expect(replayResp.StatusCode).To(Equal(http.StatusForbidden))
+
+		afterCreateRaw, err := os.ReadFile(herdrStateFile)
+		Expect(err).NotTo(HaveOccurred())
+		var afterCreate struct {
+			Creates []struct {
+				NoFocus            bool   `json:"no_focus"`
+				Kind               string `json:"kind"`
+				HadAquariumContext bool   `json:"had_aquarium_context"`
+			} `json:"creates"`
+		}
+		Expect(json.Unmarshal(afterCreateRaw, &afterCreate)).To(Succeed())
+		Expect(afterCreate.Creates).To(HaveLen(1))
+		Expect(afterCreate.Creates[0].Kind).To(Equal("pane-split"))
+		Expect(afterCreate.Creates[0].NoFocus).To(BeTrue())
+		Expect(afterCreate.Creates[0].HadAquariumContext).To(BeFalse())
 
 		cancel()
 		Expect(<-errCh).NotTo(HaveOccurred())

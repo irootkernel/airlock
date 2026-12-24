@@ -408,6 +408,29 @@ func (m *LeaseManager) RecordResizeRelayed(lease Lease, cols, rows int) error {
 	})
 }
 
+// VerifyCreate validates a pane.create stepup_token against the 6 execution-determining creation fields.
+func (m *LeaseManager) VerifyCreate(p VerifyCreateParams) (CreateStepupClaims, error) {
+	return m.verifier.VerifyCreate(p)
+}
+
+// ConsumeCreateNonce atomically consumes a pane.create token nonce right before spawning the target pane.
+func (m *LeaseManager) ConsumeCreateNonce(nonce string, expiresAt int64) error {
+	return m.verifier.ConsumeNonce(nonce, expiresAt)
+}
+
+// RecordPaneCreated appends a redacted pane_created audit entry without command arguments, cwd, or stepup_token.
+func (m *LeaseManager) RecordPaneCreated(paneID string, paneGeneration uint64, sessionID, principalRef, origin string) error {
+	return m.audit.Append(AuditEntry{
+		TS:             m.clock.Now().UTC().Format(time.RFC3339),
+		Event:          AuditPaneCreated,
+		PaneID:         paneID,
+		PaneGeneration: paneGeneration,
+		SessionID:      sessionID,
+		PrincipalRef:   principalRef,
+		Origin:         origin,
+	})
+}
+
 // Release idempotently releases an active lease matching leaseID or headerPrincipalRef without touching herdr/hc.
 func (m *LeaseManager) Release(paneID, leaseID, headerPrincipalRef string) (bool, error) {
 	now := m.clock.Now()
