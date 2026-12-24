@@ -1,7 +1,7 @@
 # Aquarium TO-BE (`First Impact`) & TIDE v1.0 Self-Contained Wire Reference
 
 This document makes `airlock` 100% self-contained for isolated development inside this directory alone. It documents:
-1. **Aquarium AS-IS (`v0.1.24`/`v0.1.25` host-pinned) vs. TO-BE (`First Impact` / `Aquarium v0.2.0`)** ecosystem architecture, the `terminal-bridge` soft capability slot, and post-`INIT-08` **Gul Cockpit** docking;
+1. **Aquarium AS-IS (`v0.1.24`/`v0.1.25` host-pinned) vs. TO-BE (`First Impact` / `Aquarium v0.2.0`)** ecosystem architecture, the `terminal-bridge` soft capability slot, independent `airlock` vs. `tether` daemon separation, and post-`INIT-08` **Gul Cockpit** docking;
 2. **The system-installed `tide` (`v0.1.0`) conformance validator CLI** (`tide check <binary> ...`); and
 3. **The complete `TIDE v1.0` wire specification** (`TIDE-CLI`, `TIDE-1A`, `TIDE-1B`, `tide.error/v1`, `tide-tree-sha256/v1` byte framing + 4 official golden vectors, `airlock clean` `global` scope, `airlock config <show|init|reset>`, and strict flat `/config.yaml` parsing).
 
@@ -10,7 +10,7 @@ This document makes `airlock` 100% self-contained for isolated development insid
 ### 1.1 Host-Pinned Development Boundary (`ADR-0008`)
 
 - **Current host runtime (AS-IS):** While `airlock` is being developed, the developer Mac runs the pinned production Aquarium plugin (`v0.1.24` / `v0.1.25`) alongside live `herdr` / `herdr-core` (`hc`) sessions and `Gul` Cockpit.
-- **Strict non-interference:** Building or testing `airlock` inside this repository must **never** write to or replace `~/.local/bin/*`, `~/.agents/skills/*`, `~/.aquarium/`, or the live host `~/.root-kernel/airlock` daemon, and must **never** start, stop, or send input to the developer's live `herdr` / `hc` terminals. Unit, integration, and E2E suites must always override `AIRLOCK_HOME` to a short `< 103`-byte temporary directory (e.g., `/tmp/al-*`) and talk exclusively to in-memory fakes or a suite-local fake `hc` helper binary.
+- **Strict non-interference:** Building or testing `airlock` inside this repository must **never** write to or replace `~/.local/bin/*`, `~/.agents/skills/*`, `~/.aquarium/`, or the live host `~/.root-kernel/airlock` daemon, and must **never** start, stop, or send input to the developer's live `herdr` / `hc` terminals. Unit, integration, and E2E suites must always override `AIRLOCK_HOME` to a short `< 103`-byte temporary directory (e.g., `/tmp/al-*`) and talk exclusively to in-memory fakes or suite-local fake `herdr` / `hc` helper binaries.
 
 ### 1.2 Aquarium TO-BE (`First Impact` / `Aquarium v0.2.0`) & Post-`INIT-08` Gul Docking
 
@@ -34,16 +34,17 @@ This document makes `airlock` 100% self-contained for isolated development insid
      }
      ```
    - **Absence / Stopped Never Blocks:** When `airlock` is not installed or its daemon is stopped (`service_state: "stopped"`), `airlock doctor` exits `0` (`status: "ready"`), `$aquarium:status` reports the optional service cleanly without warnings or errors, and local `herdr` TUI workflows (`epic-squad`, `herdr-review`, `initiative-commander`) proceed with zero friction.
-2. **External Local UDS Architecture (`D53`) & Post-`INIT-08` Gul `E35+` Docking:**
-   - Per Gul's `D53` single-gateway rule, `Gul` is the **sole** browser/Tailnet web UI and external network listener on the Mac. `airlock` opens **zero TCP/HTTP/WebSocket ports** and ships **zero web UI**; it listens strictly on `<AIRLOCK_HOME>/run/airlock.sock` (`mode 0600`, `LOCAL_PEERCRED` same-UID peer check) speaking Gul `I1` (`/aquarium/v1/describe`), `I2` (`Aquarium-*` headers), `I3` (`/aquarium/v1/operations`), and `I5` (`aq:*` `context_refs`).
-   - `airlock v0.1.0` develops and qualifies completely independently against the frozen Gul `Rev 1.7.0` UDS contract (`0` edits to the `gul` repository during `INIT-08`). Once Gul completes `INIT-08`, Gul `E35+` adds `airlock` to `internal/config/tool_registry.go`, enabling Cockpit cards to highlight `OSC 7501` `blocked` worker/reviewer panes, watch read-only terminal output (`pane.watch`), and perform short-lived `stepup.key`-verified interactive takeover (`pane.takeover.acquire` + `pane.input` / `pane.resize`).
+2. **External Local UDS Architecture (`D53`), Independent Daemon Separation (`airlock` vs. `tether`), & Post-`INIT-08` Gul `E35+` Docking:**
+   - Per Gul's `D53` single-gateway rule, `Gul` is the **sole** browser/Tailnet web UI and external network listener for human Cockpit control on the Mac. `airlock` opens **zero TCP/HTTP/WebSocket ports** and ships **zero web UI**; it listens strictly on `<AIRLOCK_HOME>/run/airlock.sock` (`mode 0600`, `LOCAL_PEERCRED` same-UID peer check) speaking Gul `I1` (`/aquarium/v1/describe`), `I2` (`Aquarium-*` headers), `I3` (`/aquarium/v1/operations`), and `I5` (`aq:*` `context_refs`).
+   - **Independent daemon boundary (`airlock` vs. `tether`):** `airlock` (human Cockpit terminal bridge, `Aquarium-Actor: user` + `stepup.key` HMAC required on all mutations) and `tether` (external Cloud LLM OAuth/Tailscale Funnel Remote MCP gateway with its own `herdr-owned.json` agent pane ledger) run as completely independent daemons talking directly to host `herdr-tui` (`herdr`) and `herdr-core` (`hc`). `airlock` never opens an `actor: "agent"` mutation path or depends on `tether`, and `tether` never requires `airlock` to be running; when `airlock.sock` is active, `tether` may perform an optional read-only `GET /api/v1/panes/{pane_id}` advisory lock check using shared canonical `<runtime>:<session>:...` pane IDs to honor `takeover.locked == true`.
+   - `airlock` develops and qualifies independently against the Gul `Rev 1.7.0` UDS contract (`0` edits to the `gul` repository during `INIT-08`). Once Gul completes `INIT-08`, Gul `E35+` registers `airlock`, enabling Cockpit operators to browse `herdr-tui` (`rk-aquarium`, `rk-product`, ...) and `herdr-core` (`default`, ...) sessions/workspaces/panes, highlight `OSC 7501` `blocked` worker/reviewer panes, watch read-only terminal output (`pane.watch`), perform short-lived `stepup.key`-verified interactive takeover (`pane.takeover.acquire` + `pane.input` / `pane.resize`), and open new panes inside selected sessions/workspaces (`pane.create`).
 3. **CLI-First `0`-MCP Discipline & Unified `~/.root-kernel/airlock` Home (`ADR-0018`):**
    - `airlock` exposes **zero MCP tools** (`surfaces.mcp: {"supported": false}`); agents inspect readiness or `I5` pane context via `$use-airlock` CLI subcommands (`airlock doctor`, `airlock daemon status`, `airlock context`).
    - All runtime state lives under `${AIRLOCK_HOME:-${ROOT_KERNEL_HOME:-~/.root-kernel}/airlock}` (`0700`), keeping `<AIRLOCK_HOME>/run/airlock.sock` around `51` bytes on `/Users/<user>/.root-kernel/airlock/run/airlock.sock` (safely below macOS's `103`-byte `sun_path` limit).
 
 ## 2. System-Installed `tide` (`v0.1.0`) CLI Validator Guide
 
-The `tide` (`v0.1.0`) conformance validator CLI is **installed on the host system (`PATH`)**. Run the installed `tide` executable directly against built `airlock` binaries during `EPIC-001`–`EPIC-004` and inside `make test-deploy`.
+The `tide` (`v0.1.0`) conformance validator CLI is **installed on the host system (`PATH`)**. Run the installed `tide` executable directly against built `airlock` binaries during development and inside `make test-deploy`.
 
 ### 2.1 `tide` CLI Commands and Options
 
@@ -80,14 +81,14 @@ tide check <binary> [--cli] [--mcp] [--json] [--repo <path>] [--source-root <pat
    - `version --contract` without `--json` must exit `2` with empty `stdout` and `airlock: ...` on `stderr`.
    - `paired_skills[0]` (`use-airlock` -> `skills/use-airlock`) must match `tide-tree-sha256/v1` byte-for-byte.
 2. **Version, Help, and `tide.error/v1` (`cli.version.*`, `cli.help`, `cli.error.invalid-usage`):**
-   - `airlock version` / `airlock --version` -> `airlock v0.1.0\n` (exit `0`).
-   - `airlock version --json` -> `{"name":"airlock","version":"0.1.0"}\n` (**bare SemVer without leading `v`**; `tide check` rejects `"v0.1.0"` unless `--allow-legacy-version` is passed!).
+   - `airlock version` / `airlock --version` -> `airlock v<semver>\n` (exit `0`).
+   - `airlock version --json` -> `{"name":"airlock","version":"<semver>"}\n` (**bare SemVer without leading `v`**; `tide check` rejects `"v0.1.0"` unless `--allow-legacy-version` is passed!).
    - `-h`, `--help`, `help`, `help version` -> exit `0` with non-empty `stdout` and empty `stderr`.
    - Unknown flag in JSON/contract mode (`airlock version --contract --json --definitely-unknown-flag`) -> exit `2` with 1 valid `tide.error/v1` JSON object (`error.code == "INVALID_USAGE"`) on `stdout` and empty `stderr`.
 3. **Doctor & Stopped-Daemon Invariant (`cli.doctor.*`, `tide1.doctor.*`):**
    - `airlock doctor` (human), `airlock doctor --json`, and `airlock doctor --contract --json` run inside an empty isolated `HOME` / `AIRLOCK_HOME` with **zero writes or mtime mutations**.
    - Because `surfaces.doctor` is `{"supported": true, "target_kind": "none", "target_flag": null}`, `target` is always `{"kind": "none", "root": null}` and passing `-C` / `--target` to `airlock doctor` fails with `INVALID_USAGE` (exit `2`).
-   - When the daemon is not running in that empty home, `service_state` MUST be `"stopped"`, no `checks[]` entry may report `"warn"` or `"fail"` solely because the daemon is stopped (or because optional `hc` is not running), `status` is `"ready"`, and exit code is `0` (`tide1.doctor.stopped-service`).
+   - When the daemon is not running in that empty home, `service_state` MUST be `"stopped"`, no `checks[]` entry may report `"warn"` or `"fail"` solely because the daemon is stopped (or because optional `herdr`/`hc` is not running), `status` is `"ready"`, and exit code is `0` (`tide1.doctor.stopped-service`).
 4. **Config Surface (`cli.config.*` — Required When `surfaces.config.supported == true`):**
    - `airlock config show` (exit `0`, read-only — creates zero files in empty `AIRLOCK_HOME`, names the resolved `<AIRLOCK_HOME>/config.yaml` path on `stdout`, and prints effective default config YAML or `--json` object).
    - `airlock config init` (exit `0`, creates `<AIRLOCK_HOME>` `0700` and `<AIRLOCK_HOME>/config.yaml` `0600`; refuses to overwrite an existing `config.yaml` unless `reset --yes` is called, exiting `2`).
@@ -195,7 +196,7 @@ tide check <binary> [--cli] [--mcp] [--json] [--repo <path>] [--source-root <pat
       {
         "id": "herdr.cli_probe",
         "status": "pass",
-        "summary": "hc runtime optional when stopped (or compatible when present)"
+        "summary": "herdr/hc runtime optional when stopped (or compatible when present)"
       }
     ],
     "remediation": []
@@ -237,8 +238,8 @@ Both `<AIRLOCK_HOME>/config.yaml` (managed by `airlock config <show|init|reset>`
 - Split on `\n`, strip at most one trailing `\r` (reject remaining `\r` or leading UTF-8 BOM `\uFEFF`), ignore blank lines `^[ \t]*$` and comment lines `^[ \t]*#[^\r\n]*$`.
 - Match `^([A-Za-z0-9_.-]+):[ \t]+([^ \t\r\n][^\r\n]*?)[ \t]*$`; reject duplicate keys (whether known or unknown).
 - Value forms: double-quoted (`"..."` supporting `\\`, `\"`, `\n`, `\t`), single-quoted (`'...'` literal, no inner `'`), or unquoted scalar not starting with `& * ! [ { | > ' "` and containing no `#`.
-- Supported keys in `<AIRLOCK_HOME>/config.yaml` (`mode 0600`):
+- Supported keys in `<AIRLOCK_HOME>/config.yaml` (`mode 0600`, `workspace_roots` removed in `EPIC-005` because `airlock` trusts `herdr`'s native session and workspace project mappings directly):
   - `scrollback_lines`: positive integer `64..10000` (default `500`)
   - `remote_terminal_enabled`: boolean `false | true` (default `false`)
-  - `workspace_roots`: comma-separated absolute canonical directory paths (`/...`, no `..` segments; empty `""` means allow only agent-allocated `hc` panes with `aq:*` labels or `--subagent-pane` markers)
   - `audit_retention_days`: positive integer `1..365` (default `14`)
+  - *(Upgrade compatibility note (`EPIC-005`): `config init` / `reset` / `show` emit only the 3 supported keys above; when loading a pre-existing `v0.1.0` `config.yaml` on disk, the parser silently ignores a legacy `workspace_roots` entry while still rejecting any other unknown key with `ErrInvalidConfig`.)*
