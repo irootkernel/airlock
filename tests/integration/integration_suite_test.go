@@ -11,13 +11,14 @@ import (
 )
 
 var (
-	suiteBinDir string
-	fakeHCBin   string
+	suiteBinDir  string
+	fakeHCBin    string
+	fakeHerdrBin string
 )
 
 func TestIntegrationSuite(t *testing.T) {
 	RegisterFailHandler(Fail)
-	RunSpecs(t, "Airlock UDS & Fake-hc Integration Suite")
+	RunSpecs(t, "Airlock UDS, Fake-herdr & Fake-hc Integration Suite")
 }
 
 var _ = BeforeSuite(func() {
@@ -26,9 +27,14 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 
 	fakeHCBin = filepath.Join(suiteBinDir, "fakehc")
-	cmd := exec.Command("go", "build", "-trimpath", "-o", fakeHCBin, "./fakehc")
-	out, err := cmd.CombinedOutput()
-	Expect(err).NotTo(HaveOccurred(), string(out))
+	cmdHC := exec.Command("go", "build", "-trimpath", "-o", fakeHCBin, "./fakehc")
+	outHC, err := cmdHC.CombinedOutput()
+	Expect(err).NotTo(HaveOccurred(), string(outHC))
+
+	fakeHerdrBin = filepath.Join(suiteBinDir, "fakeherdr")
+	cmdHerdr := exec.Command("go", "build", "-trimpath", "-o", fakeHerdrBin, "./fakeherdr")
+	outHerdr, err := cmdHerdr.CombinedOutput()
+	Expect(err).NotTo(HaveOccurred(), string(outHerdr))
 })
 
 var _ = AfterSuite(func() {

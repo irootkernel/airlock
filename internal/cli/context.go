@@ -63,16 +63,11 @@ func runContext(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
 	if !queriedDaemon {
 		router := opts.HerdrRouter
 		if router == nil {
-			bridge := opts.HerdrBridge
-			if bridge == nil {
-				bridge = herdr.NewBridge(
-					herdr.NewExecClient(opts.Getenv, opts.Environ),
-					herdr.NewCachedExecGitRefResolver(nil, opts.Environ),
-					nil,
-					opts.Now,
-				)
+			if opts.HerdrBridge != nil {
+				router = herdr.NewRuntimeRouter(nil, opts.HerdrBridge)
+			} else {
+				router = herdr.NewDefaultRuntimeRouter(opts.Getenv, opts.Environ, opts.Now)
 			}
-			router = herdr.NewRuntimeRouter(nil, bridge)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()

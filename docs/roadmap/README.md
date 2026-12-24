@@ -34,7 +34,7 @@ Epic status is independent of child task status. Completing every child task doe
 | EPIC-003 | Implement Gul I1/I3 UDS endpoints, read-only pane.watch, and daemon-side stepup.key HMAC takeover security | Completed |
 | EPIC-004 | Finalize paired use-airlock skill, UDS/fake-hc qualification, and v0.1.0 release readiness | Completed |
 | EPIC-005 | Remove workspace_roots gate, reconcile hc 0.1.23+ runtime compatibility, and introduce canonical multi-runtime pane addressing | Completed |
-| EPIC-006 | Implement non-destructive herdr-tui (0.9.5+) multi-session, workspace, tab, and pane adapter | Planned |
+| EPIC-006 | Implement non-destructive herdr-tui (0.9.5+) multi-session, workspace, tab, and pane adapter | Completed |
 | EPIC-007 | Expose workspaces.list hierarchy discovery and stepup.key-verified user pane.create across herdr-tui and herdr-core | Planned |
 
 ## EPIC-000: Independent Tasks
@@ -137,7 +137,7 @@ Keep `airlock` independent of `tether`, remove the redundant `workspace_roots` c
 
 ## EPIC-006: Implement Non-Destructive herdr-tui (0.9.5+) Multi-Session, Workspace, Tab, and Pane Adapter
 
-**Status:** `Planned`
+**Status:** `Completed`
 
 **Target Release:** `v0.2.0`
 
@@ -149,8 +149,8 @@ Add a non-destructive `herdr-tui` (`herdr 0.9.5+`, protocol 22, `AIRLOCK_HERDR_B
 
 | Task | Title | Summary | Status | Depends On |
 | --- | --- | --- | --- | --- |
-| TASK-015 | Implement `herdr-tui` (`herdr`) session, workspace/tab/pane snapshot, `worktree`, and `OSC 7501` discovery adapter | Discover active named TUI sessions (`herdr session list --json`), query `herdr --session <name> api snapshot` with invasive lifecycle commands blocked, derive `aq:git:{repo,worktree}` from `WorkspaceInfo.worktree` and `PaneInfo.foreground_cwd`/`cwd`, and normalize `AgentStatus` + `OSC 7501` metadata. | Planned | TASK-013 |
-| TASK-016 | Wire `herdr-tui` existing-pane scrollback watch, step-up input/resize, and deterministic `fakeherdr` test double | Implement TUI scrollback reads (`pane read --source recent-unwrapped`), takeover key/text relay (`pane send-keys` / `pane send-text` and `terminal session control --takeover`), resize, and state-file-backed `tests/integration/fakeherdr` multi-session (`rk-aquarium`, `rk-product`) tests. | Planned | TASK-015 |
+| TASK-015 | Implement `herdr-tui` (`herdr`) session, workspace/tab/pane snapshot, `worktree`, and `OSC 7501` discovery adapter | Discover active named TUI sessions (`herdr session list --json`), query `herdr --session <name> api snapshot` with invasive lifecycle commands blocked, derive `aq:git:{repo,worktree}` from `WorkspaceInfo.worktree` and `PaneInfo.foreground_cwd`/`cwd`, and normalize `AgentStatus` + `OSC 7501` metadata. | Completed | TASK-013 |
+| TASK-016 | Wire `herdr-tui` existing-pane scrollback watch, step-up input/resize, and deterministic `fakeherdr` test double | Implement TUI scrollback reads (`pane read --source recent-unwrapped`), takeover key/text relay (`pane send-keys` / `pane send-text` and `terminal session control --takeover`), resize, and state-file-backed `tests/integration/fakeherdr` multi-session (`rk-aquarium`, `rk-product`) tests. | Completed | TASK-015 |
 
 ## EPIC-007: Expose workspaces.list Hierarchy Discovery and stepup.key-Verified User pane.create Across herdr-tui and herdr-core
 

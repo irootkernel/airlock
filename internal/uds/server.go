@@ -76,11 +76,11 @@ func NewServer(opts ServerOptions) *Server {
 	}
 	router := opts.Router
 	if router == nil {
-		bridge := opts.Bridge
-		if bridge == nil {
-			bridge = herdr.NewBridge(nil, nil, nil, nowFn)
+		if opts.Bridge != nil {
+			router = herdr.NewRuntimeRouter(nil, opts.Bridge)
+		} else {
+			router = herdr.NewDefaultRuntimeRouter(nil, nil, nowFn)
 		}
-		router = herdr.NewRuntimeRouter(nil, bridge)
 	}
 	keepalive := opts.KeepaliveInterval
 	if keepalive <= 0 {

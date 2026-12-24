@@ -382,4 +382,307 @@ var _ = Describe("Local UDS daemon lifecycle, Gul I1/I3 bridge, multi-client rac
 		Expect(<-errCh).NotTo(HaveOccurred())
 		Expect(syscall.Kill(hcProc.Process.Pid, 0)).To(Succeed())
 	})
+
+	It("bridges multi-session fakeherdr (rk-aquarium, rk-product) over UDS with recent-unwrapped watch, non-newline send-text/send-keys takeover, and takeover resize", func() {
+		aqDir := filepath.Join(shortRoot, "aq-repo")
+		prodDir := filepath.Join(shortRoot, "prod-repo")
+		Expect(os.MkdirAll(aqDir, 0o700)).To(Succeed())
+		Expect(os.MkdirAll(prodDir, 0o700)).To(Succeed())
+
+		herdrStateFile := filepath.Join(shortRoot, "fakeherdr-state.json")
+		herdrInitial := map[string]any{
+			"sessions": []map[string]any{
+				{
+					"name":     "rk-aquarium",
+					"running":  true,
+					"pid":      41200,
+					"version":  "0.9.5",
+					"protocol": 22,
+					"workspaces": []map[string]any{
+						{
+							"id":   "w1",
+							"name": "airlock",
+							"worktree": map[string]any{
+								"repo_root":     aqDir,
+								"checkout_path": aqDir,
+							},
+						},
+					},
+					"tabs": []map[string]any{
+						{"id": "w1:t1", "workspace_id": "w1", "name": "main", "focused": true, "pane_ids": []string{"w1:p1"}},
+					},
+					"panes": []map[string]any{
+						{
+							"id":                "w1:p1",
+							"workspace_id":      "w1",
+							"tab_id":            "w1:t1",
+							"name":              "claude-aq",
+							"cwd":               aqDir,
+							"foreground_cwd":    aqDir,
+							"agent":             "claude",
+							"agent_status":      "blocked",
+							"agent_session_key": "sess_aq_1",
+							"scrollback":        []string{"aq line 1", "aq prompt?"},
+						},
+					},
+				},
+				{
+					"name":               "rk-product",
+					"running":            true,
+					"pid":                41288,
+					"version":            "0.9.5",
+					"protocol":           22,
+					"resize_unsupported": true,
+					"workspaces": []map[string]any{
+						{
+							"id":   "w1",
+							"name": "product",
+							"worktree": map[string]any{
+								"repo_root":     prodDir,
+								"checkout_path": prodDir,
+							},
+						},
+					},
+					"tabs": []map[string]any{
+						{"id": "w1:t1", "workspace_id": "w1", "name": "dev", "focused": true, "pane_ids": []string{"w1:p1"}},
+					},
+					"panes": []map[string]any{
+						{
+							"id":                "w1:p1",
+							"workspace_id":      "w1",
+							"tab_id":            "w1:t1",
+							"name":              "codex-prod",
+							"cwd":               prodDir,
+							"agent":             "codex",
+							"agent_status":      map[string]any{"state": "working", "msg": "building"},
+							"agent_session_key": "sess_prod_1",
+							"scrollback":        []string{"prod output"},
+						},
+					},
+				},
+			},
+		}
+		rawHerdr, err := json.Marshal(herdrInitial)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(os.WriteFile(herdrStateFile, rawHerdr, 0o600)).To(Succeed())
+
+		hcStateFile := filepath.Join(shortRoot, "fakehc-stopped.json")
+		Expect(os.WriteFile(hcStateFile, []byte(`{"running":false}`), 0o600)).To(Succeed())
+
+		envSlice := append(
+			os.Environ(),
+			"AIRLOCK_HOME="+paths.Home,
+			"AIRLOCK_HERDR_BIN="+fakeHerdrBin,
+			"FAKE_HERDR_STATE_FILE="+herdrStateFile,
+			"AIRLOCK_HC_BIN="+fakeHCBin,
+			"FAKE_HC_STATE_FILE="+hcStateFile,
+			`AQUARIUM_CONTEXT={"v":1,"refs":["aq:aquarium:epic:EPIC-006"]}`,
+		)
+		getenv := func(k string) string {
+			switch k {
+			case "AIRLOCK_HOME":
+				return paths.Home
+			case "AIRLOCK_HERDR_BIN":
+				return fakeHerdrBin
+			case "FAKE_HERDR_STATE_FILE":
+				return herdrStateFile
+			case "AIRLOCK_HC_BIN":
+				return fakeHCBin
+			case "FAKE_HC_STATE_FILE":
+				return hcStateFile
+			default:
+				return os.Getenv(k)
+			}
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		builder := uds.NewDaemonHandlerBuilder("0.2.0", getenv, func() []string { return envSlice }, nil, nil)
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- daemon.RunForeground(ctx, paths, "0.2.0", builder)
+		}()
+
+		Eventually(func() string {
+			rep, stErr := daemon.Status(paths)
+			if stErr != nil {
+				return ""
+			}
+			return rep.ServiceState
+		}, 3*time.Second, 20*time.Millisecond).Should(Equal("running"))
+
+		stepupKey, err := security.ReadStepupKey(paths.StepupKeyPath)
+		Expect(err).NotTo(HaveOccurred())
+		client := newUDSHTTPClient(paths.SocketPath)
+
+		respSess, err := client.Get("http://localhost/api/v1/sessions")
+		Expect(err).NotTo(HaveOccurred())
+		var sessEnv struct {
+			OK   bool `json:"ok"`
+			Data struct {
+				Sessions []struct {
+					SessionID string `json:"session_id"`
+					Runtime   string `json:"runtime"`
+				} `json:"sessions"`
+			} `json:"data"`
+		}
+		Expect(json.NewDecoder(respSess.Body).Decode(&sessEnv)).To(Succeed())
+		_ = respSess.Body.Close()
+		Expect(sessEnv.OK).To(BeTrue())
+		Expect(sessEnv.Data.Sessions).To(HaveLen(2))
+
+		watchCtx, watchCancel := context.WithCancel(context.Background())
+		watchReq, err := http.NewRequestWithContext(watchCtx, http.MethodGet, "http://localhost/api/v1/panes/tui:rk-aquarium:w1:p1/watch?tail_lines=5", nil)
+		Expect(err).NotTo(HaveOccurred())
+		watchResp, err := client.Do(watchReq)
+		Expect(err).NotTo(HaveOccurred())
+		scanner := bufio.NewScanner(watchResp.Body)
+		Expect(scanner.Scan()).To(BeTrue())
+		Expect(scanner.Text()).To(ContainSubstring(`"aq prompt?"`))
+		watchCancel()
+		_ = watchResp.Body.Close()
+
+		respAq, err := client.Get("http://localhost/api/v1/panes/tui:rk-aquarium:w1:p1")
+		Expect(err).NotTo(HaveOccurred())
+		var aqEnv struct {
+			Data struct {
+				Pane struct {
+					PaneGeneration uint64 `json:"pane_generation"`
+				} `json:"pane"`
+			} `json:"data"`
+		}
+		Expect(json.NewDecoder(respAq.Body).Decode(&aqEnv)).To(Succeed())
+		_ = respAq.Body.Close()
+		aqGen := aqEnv.Data.Pane.PaneGeneration
+
+		nowUnix := time.Now().Unix()
+		aqTok, err := security.SignToken(stepupKey, security.StepupClaims{
+			V:               1,
+			PaneID:          "tui:rk-aquarium:w1:p1",
+			PaneGeneration:  aqGen,
+			PrincipalRef:    "gul-session:tui_operator_12345678",
+			ClientSessionID: "cs_tui_operator_01",
+			Origin:          "local",
+			IssuedAt:        nowUnix,
+			ExpiresAt:       nowUnix + 120,
+			Nonce:           "nonce_tui_aq_0123456789abcdef",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		acqResp, err := client.Post(
+			"http://localhost/api/v1/panes/tui:rk-aquarium:w1:p1/takeover",
+			"application/json",
+			strings.NewReader(fmt.Sprintf(`{"pane_generation":%d,"stepup_token":%q,"force_preempt":false}`, aqGen, aqTok)),
+		)
+		Expect(err).NotTo(HaveOccurred())
+		var leaseEnv struct {
+			Data struct {
+				LeaseID string `json:"lease_id"`
+			} `json:"data"`
+		}
+		Expect(json.NewDecoder(acqResp.Body).Decode(&leaseEnv)).To(Succeed())
+		_ = acqResp.Body.Close()
+		Expect(acqResp.StatusCode).To(Equal(http.StatusOK))
+
+		inBody := fmt.Sprintf(
+			`{"lease_id":%q,"pane_generation":%d,"stepup_token":%q,"data_b64":%q}`,
+			leaseEnv.Data.LeaseID,
+			aqGen,
+			aqTok,
+			base64.StdEncoding.EncodeToString([]byte("echo hi")),
+		)
+		inResp, err := client.Post("http://localhost/api/v1/panes/tui:rk-aquarium:w1:p1/input", "application/json", strings.NewReader(inBody))
+		Expect(err).NotTo(HaveOccurred())
+		_ = inResp.Body.Close()
+		Expect(inResp.StatusCode).To(Equal(http.StatusOK))
+
+		rszResp, err := client.Post(
+			"http://localhost/api/v1/panes/tui:rk-aquarium:w1:p1/resize",
+			"application/json",
+			strings.NewReader(fmt.Sprintf(`{"lease_id":%q,"pane_generation":%d,"stepup_token":%q,"cols":140,"rows":45}`, leaseEnv.Data.LeaseID, aqGen, aqTok)),
+		)
+		Expect(err).NotTo(HaveOccurred())
+		_ = rszResp.Body.Close()
+		Expect(rszResp.StatusCode).To(Equal(http.StatusOK))
+
+		respProd, err := client.Get("http://localhost/api/v1/panes/tui:rk-product:w1:p1")
+		Expect(err).NotTo(HaveOccurred())
+		var prodEnv struct {
+			Data struct {
+				Pane struct {
+					PaneGeneration uint64 `json:"pane_generation"`
+				} `json:"pane"`
+			} `json:"data"`
+		}
+		Expect(json.NewDecoder(respProd.Body).Decode(&prodEnv)).To(Succeed())
+		_ = respProd.Body.Close()
+		prodGen := prodEnv.Data.Pane.PaneGeneration
+
+		prodTok, err := security.SignToken(stepupKey, security.StepupClaims{
+			V:               1,
+			PaneID:          "tui:rk-product:w1:p1",
+			PaneGeneration:  prodGen,
+			PrincipalRef:    "gul-session:tui_operator_12345678",
+			ClientSessionID: "cs_tui_operator_01",
+			Origin:          "local",
+			IssuedAt:        nowUnix,
+			ExpiresAt:       nowUnix + 120,
+			Nonce:           "nonce_tui_pr_0123456789abcdef",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		prodAcq, err := client.Post(
+			"http://localhost/api/v1/panes/tui:rk-product:w1:p1/takeover",
+			"application/json",
+			strings.NewReader(fmt.Sprintf(`{"pane_generation":%d,"stepup_token":%q,"force_preempt":false}`, prodGen, prodTok)),
+		)
+		Expect(err).NotTo(HaveOccurred())
+		var prodLease struct {
+			Data struct {
+				LeaseID string `json:"lease_id"`
+			} `json:"data"`
+		}
+		Expect(json.NewDecoder(prodAcq.Body).Decode(&prodLease)).To(Succeed())
+		_ = prodAcq.Body.Close()
+
+		prodRsz, err := client.Post(
+			"http://localhost/api/v1/panes/tui:rk-product:w1:p1/resize",
+			"application/json",
+			strings.NewReader(fmt.Sprintf(`{"lease_id":%q,"pane_generation":%d,"stepup_token":%q,"cols":120,"rows":30}`, prodLease.Data.LeaseID, prodGen, prodTok)),
+		)
+		Expect(err).NotTo(HaveOccurred())
+		_ = prodRsz.Body.Close()
+		Expect(prodRsz.StatusCode).To(Equal(http.StatusUnprocessableEntity))
+
+		afterRaw, err := os.ReadFile(herdrStateFile)
+		Expect(err).NotTo(HaveOccurred())
+		var afterHerdr struct {
+			SentInputs []struct {
+				Session            string `json:"session"`
+				PaneID             string `json:"pane_id"`
+				Method             string `json:"method"`
+				Text               string `json:"text"`
+				HadAquariumContext bool   `json:"had_aquarium_context"`
+			} `json:"sent_inputs"`
+			Resizes []struct {
+				Session  string `json:"session"`
+				Takeover bool   `json:"takeover"`
+				Cols     int    `json:"cols"`
+				Rows     int    `json:"rows"`
+			} `json:"resizes"`
+			Violations []string `json:"violations"`
+		}
+		Expect(json.Unmarshal(afterRaw, &afterHerdr)).To(Succeed())
+		Expect(afterHerdr.Violations).To(BeEmpty())
+		Expect(afterHerdr.SentInputs).To(HaveLen(1))
+		Expect(afterHerdr.SentInputs[0].Method).To(Equal("send-text"))
+		Expect(afterHerdr.SentInputs[0].Text).To(Equal("echo hi"))
+		Expect(afterHerdr.SentInputs[0].HadAquariumContext).To(BeFalse())
+		Expect(afterHerdr.Resizes).To(HaveLen(1))
+		Expect(afterHerdr.Resizes[0].Takeover).To(BeTrue())
+		Expect(afterHerdr.Resizes[0].Cols).To(Equal(140))
+
+		cancel()
+		Expect(<-errCh).NotTo(HaveOccurred())
+	})
 })

@@ -322,17 +322,11 @@ func NewDaemonRouterHandlerBuilder(
 
 		rt := router
 		if rt == nil {
-			b := bridge
-			if b == nil {
-				gitRes := herdr.NewCachedExecGitRefResolver(nil, environ)
-				b = herdr.NewBridge(
-					herdr.NewExecClient(getenv, environ),
-					gitRes,
-					nil,
-					clock.Now,
-				)
+			if bridge != nil {
+				rt = herdr.NewRuntimeRouter(nil, bridge)
+			} else {
+				rt = herdr.NewDefaultRuntimeRouter(getenv, environ, clock.Now)
 			}
-			rt = herdr.NewRuntimeRouter(nil, b)
 		}
 
 		srv := NewServer(ServerOptions{
