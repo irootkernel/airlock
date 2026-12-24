@@ -35,8 +35,6 @@ def airlock_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
     env = os.environ.copy()
     env.update(
         GOTOOLCHAIN="local",
-        GOPROXY="off",
-        GOSUMDB="off",
     )
     proc = subprocess.run(
         ["go", "build", "-trimpath", "-o", str(output_bin), "./cmd/airlock"],

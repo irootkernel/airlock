@@ -203,7 +203,7 @@ def verify_uds_stress_and_fakehc(
 ) -> None:
     fakehc_bin = scratch / "fakehc"
     go_env = os.environ.copy()
-    go_env.update(GOTOOLCHAIN="local", GOPROXY="off", GOSUMDB="off")
+    go_env.update(GOTOOLCHAIN="local")
     build_hc = subprocess.run(
         [
             "go",
@@ -396,7 +396,9 @@ def main(argv: list[str] | None = None) -> int:
     source_root = Path(args.source_root).resolve()
     assert binary.is_file(), f"airlock binary not found: {binary}"
 
-    tide_cli = shutil.which("tide")
+    tide_cli = (
+        None if os.environ.get("AIRLOCK_SKIP_TIDE_CLI") == "1" else shutil.which("tide")
+    )
     if tide_cli:
         env = os.environ.copy()
         env["TMPDIR"] = "/tmp"

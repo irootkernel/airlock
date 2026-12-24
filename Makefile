@@ -17,11 +17,8 @@ endif
 export MISE_AUTO_INSTALL := 0
 export MISE_EXEC_AUTO_INSTALL := 0
 export GOTOOLCHAIN := local
-export GOPROXY := off
-export GOSUMDB := off
 export GOFLAGS := -mod=readonly
 export GIT_TERMINAL_PROMPT := 0
-export GIT_ALLOW_PROTOCOL := file
 export GIT_PAGER := cat
 export PAGER := cat
 export PYTEST_DISABLE_PLUGIN_AUTOLOAD := 1
@@ -46,21 +43,13 @@ test-prepare:
 	git --no-pager diff --check
 
 test-unit:
-	@if command -v ginkgo >/dev/null 2>&1; then \
-		ginkgo --no-color --race -- -test.count=1 -test.v ./internal/...; \
-	else \
-		go test -race -count=1 ./internal/...; \
-	fi
+	go test -race -count=1 -v ./internal/... -args -ginkgo.no-color
 
 test-int:
 	@if [ -d tests/integration ] && find tests/integration -name '*_test.go' | grep -q .; then \
-		if command -v ginkgo >/dev/null 2>&1; then \
-			ginkgo --no-color --race -- -test.count=1 -test.v ./tests/integration/...; \
-		else \
-			go test -race -count=1 ./tests/integration/...; \
-		fi; \
+		go test -race -count=1 -v ./tests/integration/... -args -ginkgo.no-color; \
 	else \
-		go test -race -count=1 ./cmd/...; \
+		go test -race -count=1 -v ./cmd/... -args -ginkgo.no-color; \
 	fi
 
 test-e2e:
@@ -84,7 +73,7 @@ test-deploy:
 	if command -v tide >/dev/null 2>&1; then \
 		TMPDIR=/tmp tide check "$$AIRLOCK_BIN" --cli --source-root "$$(pwd -P)"; \
 	fi; \
-	$(PYTHON) -I -B scripts/verify_deploy_gate.py --binary "$$AIRLOCK_BIN" --source-root "$$(pwd -P)"
+	AIRLOCK_SKIP_TIDE_CLI=1 $(PYTHON) -I -B scripts/verify_deploy_gate.py --binary "$$AIRLOCK_BIN" --source-root "$$(pwd -P)"
 
 build:
 	mkdir -p bin

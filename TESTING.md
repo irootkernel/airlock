@@ -19,7 +19,7 @@ Automated tests verify CLI/`TIDE-1` wire contracts, UDS socket permissions (`070
 - Heavy / cross-binary deploy-tier gate (disjoint from `make test`): `make test-deploy`
 - Local binary build helper (outside test stages): `make build`
 
-`Makefile` exports non-interactive, zero-auto-install, and offline environment guards (`MISE_AUTO_INSTALL=0`, `MISE_EXEC_AUTO_INSTALL=0`, `GOTOOLCHAIN=local`, `GOPROXY=off`, `GOSUMDB=off`, `GOFLAGS=-mod=readonly`, `GIT_TERMINAL_PROMPT=0`, `GIT_ALLOW_PROTOCOL=file`, `GIT_PAGER=cat`, `PAGER=cat`, `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`, `AIRLOCK_IGNORE_LOCAL_CONFIG=1`, and empty `PYTEST_ADDOPTS`).
+`Makefile` exports non-interactive and zero-auto-install environment guards (`MISE_AUTO_INSTALL=0`, `MISE_EXEC_AUTO_INSTALL=0`, `GOTOOLCHAIN=local`, `GOFLAGS=-mod=readonly`, `GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat`, `PAGER=cat`, `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`, `AIRLOCK_IGNORE_LOCAL_CONFIG=1`, and empty `PYTEST_ADDOPTS`).
 
 ## Stage Mapping
 
