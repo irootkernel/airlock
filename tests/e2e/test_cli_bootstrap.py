@@ -213,7 +213,8 @@ def test_doctor_config_clean_and_daemon_lifecycle(
     assert doc_payload["status"] == "ready"
     assert doc_payload["service_state"] == "stopped"
 
-    # 2. config show (read-only), init, duplicate init refusal (exit 2), and reset.
+    # 2. config show (read-only + names config path), init, duplicate init refusal (exit 2), and reset (--dry-run / --yes).
+    cfg_file = short_airlock_home / "config.yaml"
     cfg_show = subprocess.run(
         [str(airlock_binary), "config", "show"],
         cwd="/tmp",
@@ -223,6 +224,7 @@ def test_doctor_config_clean_and_daemon_lifecycle(
         check=False,
     )
     assert cfg_show.returncode == 0
+    assert str(cfg_file) in cfg_show.stdout
     assert not short_airlock_home.exists()
 
     cfg_init = subprocess.run(
@@ -235,7 +237,8 @@ def test_doctor_config_clean_and_daemon_lifecycle(
     )
     assert cfg_init.returncode == 0
     assert (short_airlock_home.stat().st_mode & 0o777) == 0o700
-    assert ((short_airlock_home / "config.yaml").stat().st_mode & 0o777) == 0o600
+    assert (cfg_file.stat().st_mode & 0o777) == 0o600
+    init_bytes = cfg_file.read_bytes()
 
     cfg_dup = subprocess.run(
         [str(airlock_binary), "config", "init"],
@@ -247,7 +250,17 @@ def test_doctor_config_clean_and_daemon_lifecycle(
     )
     assert cfg_dup.returncode == 2
 
-    cfg_reset = subprocess.run(
+    cfg_dry = subprocess.run(
+        [str(airlock_binary), "config", "reset", "--dry-run"],
+        cwd="/tmp",
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cfg_dry.returncode == 0
+
+    cfg_no_yes = subprocess.run(
         [str(airlock_binary), "config", "reset"],
         cwd="/tmp",
         env=env,
@@ -255,7 +268,18 @@ def test_doctor_config_clean_and_daemon_lifecycle(
         text=True,
         check=False,
     )
+    assert cfg_no_yes.returncode == 2
+
+    cfg_reset = subprocess.run(
+        [str(airlock_binary), "config", "reset", "--yes"],
+        cwd="/tmp",
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     assert cfg_reset.returncode == 0
+    assert cfg_file.read_bytes() == init_bytes
 
     # 3. Background daemon start -> doctor running -> status -> restart -> stop -> clean.
     started = subprocess.run(

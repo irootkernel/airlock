@@ -197,6 +197,62 @@ def verify_tide_conformance(binary: Path, source_root: Path, scratch: Path) -> N
     doc = json.loads(p_doc.stdout)
     assert doc["status"] == "ready" and doc["service_state"] == "stopped"
 
+    cfg_file = home / "config.yaml"
+    p_show_absent = subprocess.run(
+        [str(binary), "config", "show"],
+        cwd="/tmp",
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_show_absent.returncode == 0 and str(cfg_file) in p_show_absent.stdout
+    assert not home.exists()
+
+    p_init = subprocess.run(
+        [str(binary), "config", "init"],
+        cwd="/tmp",
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_init.returncode == 0 and cfg_file.is_file()
+    init_bytes = cfg_file.read_bytes()
+
+    sentinel = init_bytes + b"# deploy-gate-sentinel\n"
+    cfg_file.write_bytes(sentinel)
+
+    p_dry = subprocess.run(
+        [str(binary), "config", "reset", "--dry-run"],
+        cwd="/tmp",
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_dry.returncode == 0 and cfg_file.read_bytes() == sentinel
+
+    p_refuse = subprocess.run(
+        [str(binary), "config", "reset"],
+        cwd="/tmp",
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_refuse.returncode == 2 and cfg_file.read_bytes() == sentinel
+
+    p_reset = subprocess.run(
+        [str(binary), "config", "reset", "--yes"],
+        cwd="/tmp",
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_reset.returncode == 0 and cfg_file.read_bytes() == init_bytes
+
 
 def verify_uds_stress_and_fakehc(
     binary: Path, source_root: Path, scratch: Path

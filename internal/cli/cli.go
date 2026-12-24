@@ -57,6 +57,7 @@ type parsedFlags struct {
 	jsonOut       bool
 	contract      bool
 	dryRun        bool
+	yes           bool
 	all           bool
 	help          bool
 	versionFlag   bool
@@ -146,7 +147,7 @@ func RunWithOptions(args []string, stdout, stderr io.Writer, opts Options) int {
 	subcmd := pf.positionals[0]
 	switch subcmd {
 	case "help":
-		if pf.contract || pf.dryRun || pf.all || pf.olderThanSet || pf.targetFlagSet {
+		if pf.contract || pf.dryRun || pf.yes || pf.all || pf.olderThanSet || pf.targetFlagSet {
 			return writeUsageError(stdout, stderr, pf.jsonOut, "unsupported flags for help")
 		}
 		if len(pf.positionals) > 2 {
@@ -213,6 +214,8 @@ func parseArgs(args []string) (parsedFlags, error) {
 			pf.contract = true
 		case tok == "--dry-run":
 			pf.dryRun = true
+		case tok == "--yes":
+			pf.yes = true
 		case tok == "--all":
 			pf.all = true
 		case tok == "-h" || tok == "--help":
@@ -283,7 +286,7 @@ func writeHelp(stdout io.Writer, topic string) {
 	case "doctor":
 		_, _ = fmt.Fprintf(stdout, "Usage: airlock doctor [--json | --contract --json]\n")
 	case "config":
-		_, _ = fmt.Fprintf(stdout, "Usage: airlock config <show | init | reset> [--json]\n")
+		_, _ = fmt.Fprintf(stdout, "Usage: airlock config <show | init | reset [--yes | --dry-run]> [--json]\n")
 	case "daemon":
 		_, _ = fmt.Fprintf(stdout, "Usage: airlock daemon <run | start | stop | restart | status> [--json]\n")
 	case "context":
@@ -296,7 +299,7 @@ func writeHelp(stdout io.Writer, topic string) {
 Usage:
   airlock version [--json | --contract --json]
   airlock doctor [--json | --contract --json]
-  airlock config <show | init | reset> [--json]
+  airlock config <show | init | reset [--yes | --dry-run]> [--json]
   airlock daemon <run | start | stop | restart | status> [--json]
   airlock context [--json]
   airlock clean (--older-than <Nd> | --all) [--dry-run] [--json]
@@ -306,7 +309,7 @@ Usage:
 }
 
 func runVersion(pf parsedFlags, stdout, stderr io.Writer) int {
-	if pf.dryRun || pf.all || pf.olderThanSet || pf.targetFlagSet {
+	if pf.dryRun || pf.yes || pf.all || pf.olderThanSet || pf.targetFlagSet {
 		return writeUsageError(stdout, stderr, pf.jsonOut, "unsupported flags for 'airlock version'")
 	}
 	if pf.contract && !pf.jsonOut {
@@ -331,7 +334,7 @@ func runDoctor(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
 	if pf.targetFlagSet {
 		return writeUsageError(stdout, stderr, pf.jsonOut, "'airlock doctor' does not accept -C or --target (target_kind is none)")
 	}
-	if pf.dryRun || pf.all || pf.olderThanSet {
+	if pf.dryRun || pf.yes || pf.all || pf.olderThanSet {
 		return writeUsageError(stdout, stderr, pf.jsonOut, "unsupported flags for 'airlock doctor'")
 	}
 	if pf.contract && !pf.jsonOut {
@@ -481,16 +484,19 @@ func buildDoctorReport(opts Options) tide.DoctorReport {
 }
 
 func runConfig(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
-	if pf.contract || pf.dryRun || pf.all || pf.olderThanSet || pf.targetFlagSet {
+	if pf.contract || pf.all || pf.olderThanSet || pf.targetFlagSet {
 		return writeUsageError(stdout, stderr, pf.jsonOut, "unsupported flags for 'airlock config'")
 	}
 	if len(pf.positionals) != 2 {
-		return writeUsageError(stdout, stderr, pf.jsonOut, "usage: airlock config <show | init | reset> [--json]")
+		return writeUsageError(stdout, stderr, pf.jsonOut, "usage: airlock config <show | init | reset [--yes | --dry-run]> [--json]")
 	}
 
 	action := pf.positionals[1]
 	if action != "show" && action != "init" && action != "reset" {
 		return writeUsageError(stdout, stderr, pf.jsonOut, fmt.Sprintf("unknown config subcommand %q (expected show, init, or reset)", action))
+	}
+	if action != "reset" && (pf.dryRun || pf.yes) {
+		return writeUsageError(stdout, stderr, pf.jsonOut, fmt.Sprintf("unsupported flags for 'airlock config %s'", action))
 	}
 
 	paths, err := config.ResolvePaths(opts.Getenv)
@@ -519,7 +525,11 @@ func runConfig(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
 			_, _ = io.WriteString(stdout, out)
 			return 0
 		}
-		_, _ = io.WriteString(stdout, config.FormatYAML(cfg))
+		state := "defaults"
+		if exists {
+			state = "loaded"
+		}
+		_, _ = fmt.Fprintf(stdout, "# config_file: %s (%s)\n%s", paths.ConfigFile, state, config.FormatYAML(cfg))
 		return 0
 
 	case "init":
@@ -543,6 +553,32 @@ func runConfig(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
 		return 0
 
 	case "reset":
+		if pf.dryRun {
+			exists, chkErr := config.CheckResetTargetReadOnly(paths)
+			if chkErr != nil {
+				if errors.Is(chkErr, config.ErrSocketPathTooLong) || errors.Is(chkErr, config.ErrUnsafeStatePath) {
+					return writeUsageError(stdout, stderr, pf.jsonOut, chkErr.Error())
+				}
+				return writeOperationalError(stdout, stderr, pf.jsonOut, "CONFIG_READ_FAILED", chkErr.Error())
+			}
+			cfg := config.DefaultConfig()
+			if pf.jsonOut {
+				out, _ := tide.FormatEnvelopeSuccess(map[string]any{
+					"action":  "reset",
+					"dry_run": true,
+					"exists":  exists,
+					"path":    paths.ConfigFile,
+					"config":  cfg,
+				}, "")
+				_, _ = io.WriteString(stdout, out)
+				return 0
+			}
+			_, _ = fmt.Fprintf(stdout, "dry-run: would reset %s to defaults\n", paths.ConfigFile)
+			return 0
+		}
+		if !pf.yes {
+			return writeUsageError(stdout, stderr, pf.jsonOut, "'airlock config reset' requires --yes (or --dry-run)")
+		}
 		if resetErr := config.ResetConfig(paths); resetErr != nil {
 			if errors.Is(resetErr, config.ErrSocketPathTooLong) || errors.Is(resetErr, config.ErrUnsafeStatePath) {
 				return writeUsageError(stdout, stderr, pf.jsonOut, resetErr.Error())
@@ -552,9 +588,10 @@ func runConfig(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
 		cfg := config.DefaultConfig()
 		if pf.jsonOut {
 			out, _ := tide.FormatEnvelopeSuccess(map[string]any{
-				"action": "reset",
-				"path":   paths.ConfigFile,
-				"config": cfg,
+				"action":  "reset",
+				"dry_run": false,
+				"path":    paths.ConfigFile,
+				"config":  cfg,
 			}, "")
 			_, _ = io.WriteString(stdout, out)
 			return 0
@@ -566,7 +603,7 @@ func runConfig(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
 }
 
 func runDaemon(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
-	if pf.contract || pf.dryRun || pf.all || pf.olderThanSet || pf.targetFlagSet {
+	if pf.contract || pf.dryRun || pf.yes || pf.all || pf.olderThanSet || pf.targetFlagSet {
 		return writeUsageError(stdout, stderr, pf.jsonOut, "unsupported flags for 'airlock daemon'")
 	}
 	if len(pf.positionals) != 2 {
@@ -695,8 +732,8 @@ func runDaemon(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
 }
 
 func runClean(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
-	if pf.contract {
-		return writeUsageError(stdout, stderr, pf.jsonOut, "'airlock clean' does not accept --contract")
+	if pf.contract || pf.yes {
+		return writeUsageError(stdout, stderr, pf.jsonOut, "unsupported flags for 'airlock clean'")
 	}
 	if pf.targetFlagSet {
 		return writeUsageError(stdout, stderr, pf.jsonOut, "'airlock clean' supports global scope only and rejects -C / --target")

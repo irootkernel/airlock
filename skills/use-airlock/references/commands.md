@@ -6,7 +6,7 @@ Flags (`--json`, `--contract`, `--dry-run`, `--all`, `--older-than <Nd>`) are op
 | --- | --- | --- | --- |
 | `airlock version` | `[--json]` or `[--contract --json]` | `airlock v0.1.0` / `{"name":"airlock","version":"0.1.0"}` / `tide.contract/v1` | Zero writes, zero home/network reads (`--contract` requires `--json`) |
 | `airlock doctor` | `[--json]` or `[--contract --json]` | `TIDE-CLI` text / `tide.doctor/v1` | Read-only; `target` is `{"kind":"none","root":null}` (rejects `-C`/`--target`); `service_state` is `"running"` or `"stopped"` |
-| `airlock config` | `<show \| init \| reset> [--json]` | Flat YAML / `airlock.envelope/v1` | `show` is read-only; `init` creates `0700` home and `0600` `config.yaml` (`exit 2` if present); `reset` atomically restores defaults |
+| `airlock config` | `<show \| init \| reset [--yes \| --dry-run]> [--json]` | Flat YAML / `airlock.envelope/v1` | `show` is read-only and names `<AIRLOCK_HOME>/config.yaml`; `init` creates `0700` home and `0600` `config.yaml` (`exit 2` if present); `reset` requires `--yes` (or `--dry-run`) and atomically restores defaults |
 | `airlock daemon run` | — | Foreground daemon stderr logs | Acquires `flock` on `run/airlock.lock`, strips `AQUARIUM_CONTEXT`, ensures `instance_id` & `32`-byte `0600` `stepup.key`, binds `0600` `run/airlock.sock` |
 | `airlock daemon status` | `[--json]` | 1-line text / `airlock.envelope/v1` | Read-only liveness check (`exit 0` whether `running` or `stopped`) |
 | `airlock daemon start` / `stop` / `restart` | `[--json]` | 1-line text / `airlock.envelope/v1` | Idempotent background daemon control; requires explicit user approval on host and never signals `herdr` / `hc` |

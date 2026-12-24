@@ -69,9 +69,9 @@ airlock daemon <run | start | stop | restart | status> [--json]
 ### 4. `airlock context`, `airlock config`, and `airlock clean`
 
 - **`airlock context [--json]`:** Queries the running UDS daemon (or non-invasively queries `hc ls --json` directly if the daemon is stopped, plus optional caller `AQUARIUM_CONTEXT` JSON `{"v":1,"refs":[...]}`) and returns scoped panes with their `OSC 7501` status and `I5` `context_refs[]`.
-- **`airlock config <show | init | reset> [--json]`:**
-  - `show`: Read-only; prints effective config (`<AIRLOCK_HOME>/config.yaml` merged over built-in defaults) without creating `<AIRLOCK_HOME>`.
+- **`airlock config <show | init | reset [--yes | --dry-run]> [--json]`:**
+  - `show`: Read-only; prints effective config (`<AIRLOCK_HOME>/config.yaml` merged over built-in defaults, naming the resolved config file path) without creating `<AIRLOCK_HOME>`.
   - `init`: Creates `<AIRLOCK_HOME>` (`0700`) and `<AIRLOCK_HOME>/config.yaml` (`0600`) with commented defaults; exits `2` if `config.yaml` already exists.
-  - `reset`: Atomically resets `<AIRLOCK_HOME>/config.yaml` (`0600`) to defaults.
+  - `reset`: Refuses (`exit 2`) without `--yes` (unless `--dry-run` is passed, which previews with zero writes and exits `0`); `reset --yes` atomically resets `<AIRLOCK_HOME>/config.yaml` (`0600`) to defaults.
 - **`airlock clean (--older-than <Nd> | --all) [--dry-run] [--json]`:**
   - Rejects `-C` / `--target` (exit `2`, global-only scope), requires mutually exclusive `--older-than <Nd>` (`^[1-9][0-9]*d$`) or `--all`, preserves `<AIRLOCK_HOME>/config.yaml` and active daemon files, and prunes matching takeover audit logs and dead socket/temp files (`data: {"scope":"global","dry_run":bool,"deleted_count":int,"preserved_config":true}`).

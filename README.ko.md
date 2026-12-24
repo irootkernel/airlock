@@ -22,7 +22,7 @@ airlock version [--json | --contract --json]
 airlock doctor [--json | --contract --json]
 
 # 사용자 전역 설정 관리 (<AIRLOCK_HOME>/config.yaml, mode 0600)
-airlock config <show | init | reset> [--json]
+airlock config <show | init | reset [--yes | --dry-run]> [--json]
 
 # 로컬 UDS 데몬 제어 (Gul D13에 따라 AQUARIUM_CONTEXT 제거)
 airlock daemon run

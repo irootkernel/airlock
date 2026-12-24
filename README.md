@@ -22,7 +22,7 @@ airlock version [--json | --contract --json]
 airlock doctor [--json | --contract --json]
 
 # User-global configuration (<AIRLOCK_HOME>/config.yaml, mode 0600)
-airlock config <show | init | reset> [--json]
+airlock config <show | init | reset [--yes | --dry-run]> [--json]
 
 # Unified local UDS daemon lifecycle (strips AQUARIUM_CONTEXT per Gul D13)
 airlock daemon run

@@ -16,7 +16,7 @@ import (
 )
 
 func runContext(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
-	if pf.contract || pf.dryRun || pf.all || pf.olderThanSet || pf.targetFlagSet {
+	if pf.contract || pf.dryRun || pf.yes || pf.all || pf.olderThanSet || pf.targetFlagSet {
 		return writeUsageError(stdout, stderr, pf.jsonOut, "unsupported flags for 'airlock context'")
 	}
 	if len(pf.positionals) > 1 {

@@ -28,7 +28,7 @@ const (
 
 var (
 	// ErrConfigAlreadyExists indicates airlock config init refused to overwrite an existing config.yaml.
-	ErrConfigAlreadyExists = errors.New("config.yaml already exists; use 'airlock config reset' to overwrite")
+	ErrConfigAlreadyExists = errors.New("config.yaml already exists; use 'airlock config reset --yes' to overwrite")
 	// ErrSocketPathTooLong indicates the resolved UDS socket path exceeds macOS's 103-byte sun_path limit.
 	ErrSocketPathTooLong = errors.New("socket path exceeds 103-byte macOS sun_path limit")
 	// ErrUnsafeStatePath indicates a symlink, unexpected file type, or group/world permission on AIRLOCK_HOME.
@@ -560,6 +560,34 @@ func InitConfig(paths Paths) error {
 		return fmt.Errorf("publish config.yaml: %w", err)
 	}
 	return syncDir(paths.Home)
+}
+
+// CheckResetTargetReadOnly validates <AIRLOCK_HOME>/config.yaml for 'airlock config reset --dry-run' without creating or modifying any files.
+func CheckResetTargetReadOnly(paths Paths) (bool, error) {
+	if err := ValidateSocketPathBudget(paths.SocketPath); err != nil {
+		return false, err
+	}
+	homeInfo, err := os.Lstat(paths.Home)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("%w: lstat %s: %v", ErrUnsafeStatePath, paths.Home, err)
+	}
+	if err := checkDirInfo(paths.Home, homeInfo); err != nil {
+		return false, err
+	}
+	st, err := os.Lstat(paths.ConfigFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("%w: lstat %s: %v", ErrUnsafeStatePath, paths.ConfigFile, err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return false, fmt.Errorf("%w: existing %s is not a regular file", ErrUnsafeStatePath, paths.ConfigFile)
+	}
+	return true, nil
 }
 
 // ResetConfig atomically resets <AIRLOCK_HOME>/config.yaml (0600) back to built-in defaults.

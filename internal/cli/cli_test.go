@@ -211,9 +211,14 @@ func TestConfigSubcommandLifecycle(t *testing.T) {
 		},
 	}
 
+	cfgPath := filepath.Join(home, "config.yaml")
+
 	var out, errBuf bytes.Buffer
 	if code := cli.RunWithOptions([]string{"config", "show"}, &out, &errBuf, opts); code != 0 {
 		t.Fatalf("config show failed: code=%d err=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), cfgPath) {
+		t.Fatalf("config show stdout must name config file path %q, got %q", cfgPath, out.String())
 	}
 	if _, statErr := os.Lstat(home); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("config show must not create AIRLOCK_HOME")
@@ -224,16 +229,66 @@ func TestConfigSubcommandLifecycle(t *testing.T) {
 	if code := cli.RunWithOptions([]string{"config", "init"}, &out, &errBuf, opts); code != 0 {
 		t.Fatalf("config init failed: code=%d err=%q", code, errBuf.String())
 	}
+	initialBytes, readErr := os.ReadFile(cfgPath)
+	if readErr != nil {
+		t.Fatalf("read initial config.yaml: %v", readErr)
+	}
+
 	out.Reset()
 	errBuf.Reset()
 	if code := cli.RunWithOptions([]string{"config", "init"}, &out, &errBuf, opts); code != 2 {
 		t.Fatalf("duplicate config init must exit 2, got %d", code)
 	}
 
+	sentinelBytes := append(append([]byte(nil), initialBytes...), []byte("# custom-sentinel\n")...)
+	if err := os.WriteFile(cfgPath, sentinelBytes, 0o600); err != nil {
+		t.Fatalf("write sentinel config.yaml: %v", err)
+	}
+
+	// config reset --dry-run must exit 0 without modifying config.yaml.
+	for _, dryArgs := range [][]string{{"config", "reset", "--dry-run"}, {"config", "reset", "--dry-run", "--json"}} {
+		out.Reset()
+		errBuf.Reset()
+		if code := cli.RunWithOptions(dryArgs, &out, &errBuf, opts); code != 0 || errBuf.Len() != 0 {
+			t.Fatalf("%v failed: code=%d out=%q err=%q", dryArgs, code, out.String(), errBuf.String())
+		}
+		afterDry, _ := os.ReadFile(cfgPath)
+		if !bytes.Equal(afterDry, sentinelBytes) {
+			t.Fatalf("%v mutated config.yaml", dryArgs)
+		}
+	}
+
+	// config reset without --yes must refuse (exit 2) without modifying config.yaml.
 	out.Reset()
 	errBuf.Reset()
-	if code := cli.RunWithOptions([]string{"config", "reset", "--json"}, &out, &errBuf, opts); code != 0 {
-		t.Fatalf("config reset --json failed: code=%d err=%q", code, errBuf.String())
+	if code := cli.RunWithOptions([]string{"config", "reset"}, &out, &errBuf, opts); code != 2 || out.Len() != 0 || errBuf.Len() == 0 {
+		t.Fatalf("config reset without --yes must exit 2 on stderr, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.RunWithOptions([]string{"config", "reset", "--json"}, &out, &errBuf, opts); code != 2 || errBuf.Len() != 0 || !strings.Contains(out.String(), `"INVALID_USAGE"`) {
+		t.Fatalf("config reset --json without --yes must exit 2 INVALID_USAGE, got code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	afterRefusal, _ := os.ReadFile(cfgPath)
+	if !bytes.Equal(afterRefusal, sentinelBytes) {
+		t.Fatalf("refused config reset mutated config.yaml")
+	}
+
+	// config reset --yes must restore config.yaml byte-for-byte to defaults.
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.RunWithOptions([]string{"config", "reset", "--yes"}, &out, &errBuf, opts); code != 0 || errBuf.Len() != 0 {
+		t.Fatalf("config reset --yes failed: code=%d err=%q", code, errBuf.String())
+	}
+	afterReset, _ := os.ReadFile(cfgPath)
+	if !bytes.Equal(afterReset, initialBytes) {
+		t.Fatalf("config reset --yes did not restore default config.yaml bytes")
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.RunWithOptions([]string{"config", "reset", "--yes", "--json"}, &out, &errBuf, opts); code != 0 {
+		t.Fatalf("config reset --yes --json failed: code=%d err=%q", code, errBuf.String())
 	}
 	if !strings.Contains(out.String(), `"schema":"airlock.envelope/v1"`) {
 		t.Fatalf("expected airlock.envelope/v1, got %q", out.String())

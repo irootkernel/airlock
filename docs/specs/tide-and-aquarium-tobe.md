@@ -89,9 +89,9 @@ tide check <binary> [--cli] [--mcp] [--json] [--repo <path>] [--source-root <pat
    - Because `surfaces.doctor` is `{"supported": true, "target_kind": "none", "target_flag": null}`, `target` is always `{"kind": "none", "root": null}` and passing `-C` / `--target` to `airlock doctor` fails with `INVALID_USAGE` (exit `2`).
    - When the daemon is not running in that empty home, `service_state` MUST be `"stopped"`, no `checks[]` entry may report `"warn"` or `"fail"` solely because the daemon is stopped (or because optional `hc` is not running), `status` is `"ready"`, and exit code is `0` (`tide1.doctor.stopped-service`).
 4. **Config Surface (`cli.config.*` — Required When `surfaces.config.supported == true`):**
-   - `airlock config show` (exit `0`, read-only — creates zero files in empty `AIRLOCK_HOME`, prints effective default config YAML or `--json` object).
-   - `airlock config init` (exit `0`, creates `<AIRLOCK_HOME>` `0700` and `<AIRLOCK_HOME>/config.yaml` `0600`; refuses to overwrite an existing `config.yaml` unless `reset` is called, exiting `2`).
-   - `airlock config reset` (exit `0`, atomically rewrites `<AIRLOCK_HOME>/config.yaml` `0600` back to defaults via temp file + `fsync` + `rename` inside `<AIRLOCK_HOME>`).
+   - `airlock config show` (exit `0`, read-only — creates zero files in empty `AIRLOCK_HOME`, names the resolved `<AIRLOCK_HOME>/config.yaml` path on `stdout`, and prints effective default config YAML or `--json` object).
+   - `airlock config init` (exit `0`, creates `<AIRLOCK_HOME>` `0700` and `<AIRLOCK_HOME>/config.yaml` `0600`; refuses to overwrite an existing `config.yaml` unless `reset --yes` is called, exiting `2`).
+   - `airlock config reset --dry-run` (exit `0`, zero filesystem mutations); `airlock config reset` without `--yes` (exit `2` refusal, zero mutations); `airlock config reset --yes` (exit `0`, atomically rewrites `<AIRLOCK_HOME>/config.yaml` `0600` back to defaults via temp file + `fsync` + `rename` inside `<AIRLOCK_HOME>`).
    - `airlock config --definitely-unknown-subcommand` -> exit `2` with `airlock: <message>\n` on `stderr` and empty `stdout`.
 5. **Clean Surface (`cli.clean.*` — Global-Only Scope):**
    - Because `surfaces.clean` is `{"supported": true, "scopes": ["global"]}`, passing `-C <dir>` or `--target <dir>` to `airlock clean` MUST be rejected with exit `2` (`cli.clean.scope-flags`, `INVALID_USAGE`)!
