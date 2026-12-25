@@ -2,10 +2,10 @@
 
 This directory owns the maintainer-facing specifications for Airlock's Aquarium TO-BE (`First Impact` `v0.2.0`) & `TIDE v1.0` contracts, CLI and daemon lifecycle, Gul `I1`/`I2`/`I3`/`I5` (`Rev 1.7.0`) Unix domain socket operations, dual-runtime `herdr-tui` (`herdr`) + `herdr-core` (`hc`) & `OSC 7501` relay, and `stepup.key` HMAC takeover and user pane-creation defense-in-depth.
 
-## Implementation Status (`v0.1.0` Shipped Baseline & `v0.2.0` Adopted Extensions)
+## Implementation Status (`v0.1.0` Baseline & Dual-Runtime Extensions)
 
 - **`v0.1.0` baseline (`EPIC-001`–`EPIC-004`, `Completed`):** Implemented across `cmd/airlock`, `internal/{cli,config,daemon,herdr,security,tide,uds}`, and `skills/use-airlock` and verified by `make test` and `make test-deploy`.
-- **`v0.2.0` dual-runtime & user pane-creation contracts (`EPIC-005`–`EPIC-007`, `Completed` in [`docs/roadmap/README.md`](../roadmap/README.md)):** Normative contracts for `workspace_roots` removal, canonical `<runtime>:<session>:...` addressing, `hc 0.1.23+` live compatibility (`foreground.cwd`, `hc keys` + `hc send --force`, `422 TARGET_INCOMPATIBLE` resize), `herdr-tui` (`0.9.5+`) multi-session/workspace discovery (`rk-aquarium`, `rk-product`), `workspaces.list`, and `stepup.key`-verified user `pane.create` implemented across `internal/{cli,config,herdr,security,uds}` and `skills/use-airlock`.
+- **Dual-runtime & user pane-creation contracts (`EPIC-005`–`EPIC-007`, `v0.1.0`, `Completed` in [`docs/roadmap/README.md`](../roadmap/README.md)):** Normative contracts for `workspace_roots` removal, canonical `<runtime>:<session>:...` addressing, `hc 0.1.23+` live compatibility (`foreground.cwd`, `hc keys` + `hc send --force`, `422 TARGET_INCOMPATIBLE` resize), `herdr-tui` (`0.9.5+`) multi-session/workspace discovery (`rk-aquarium`, `rk-product`), `workspaces.list`, and `stepup.key`-verified user `pane.create` implemented across `internal/{cli,config,herdr,security,uds}` and `skills/use-airlock`.
 
 ## Detailed Specifications
 

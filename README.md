@@ -14,7 +14,7 @@ Like a submarine airlock separating the inner control room (`Gul`) from the oute
 - **Daemon-Enforced Step-Up Security for Takeover & User `pane.create`:** Permits `Aquarium-Actor: user` exclusively and defaults to read-only `pane.watch`. Interactive takeover (`pane.takeover.acquire`, `pane.input`, `pane.resize`) requires short-lived `v1.<payload>.<sig>` HMAC-SHA256 tokens signed with `<AIRLOCK_HOME>/run/stepup.key` (`0600`, `32` bytes, `<= 300s` TTL) bound to `(pane_id, pane_generation)` with single-writer leases and immediate expiry revocation preserving `herdr`. User pane creation (`POST /api/v1/panes`, `idempotency: "none"`) requires `operation: "pane.create"` tokens bound 1:1 to `(session_id, workspace_id, target_pane_id, mode, cwd, command)` with anchored `cwd` inheritance validation, in-memory one-time `nonce` consumption, non-focused TUI `--no-focus` / detached `hc run --bg --outlive-parent --no-parent` execution, and redacted `0600` `logs/takeover-audit.jsonl` records.
 - **Native `TIDE v1.0` (`TIDE-CLI` & `TIDE-1`) Conformance (`0` MCP):** Implements unified `version`, `doctor`, 3-key `config` (`scrollback_lines`, `remote_terminal_enabled`, `audit_retention_days`), `daemon`, `context`, and `global`-scope `clean` surfaces plus `skills/use-airlock` (`tide-tree-sha256/v1`).
 
-## CLI & Daemon Surface (`v0.2.0`)
+## CLI & Daemon Surface (`v0.1.0`)
 
 ```bash
 # TIDE-CLI & TIDE-1 introspection (zero writes)

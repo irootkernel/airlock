@@ -20,7 +20,7 @@ airlock context [--json]
 airlock clean --all --dry-run [--json]
 ```
 
-- `airlock version --json` emits bare SemVer (`{"name":"airlock","version":"0.2.0"}`); `airlock version --contract --json` succeeds under zero-access conditions and emits `tide.contract/v1` (`surfaces.service.transport: "uds"`, `surfaces.mcp.supported: false`, `surfaces.receipt.supported: false`, `surfaces.clean.scopes: ["global"]`, `surfaces.config.supported: true`).
+- `airlock version --json` emits bare SemVer (`{"name":"airlock","version":"0.1.0"}`); `airlock version --contract --json` succeeds under zero-access conditions and emits `tide.contract/v1` (`surfaces.service.transport: "uds"`, `surfaces.mcp.supported: false`, `surfaces.receipt.supported: false`, `surfaces.clean.scopes: ["global"]`, `surfaces.config.supported: true`).
 - When the daemon is stopped, `airlock doctor` makes zero filesystem writes and reports `status: "ready"` with `service_state: "stopped"` (`exit 0`). `herdr.cli_probe` inspects both `herdr` (`AIRLOCK_HERDR_BIN`) and `hc` (`AIRLOCK_HC_BIN`) non-invasively.
 - `airlock context [--json]` inspects live `herdr-tui` (`tui:<session>:<pane>`) and `herdr-core` (`core:<session>:<addr>`) panes (`OSC 7501` states and `I5` `aq:*` `context_refs`) via the running UDS daemon or a non-starting dual-runtime fallback, trusting `herdr`'s native session/workspace project mappings directly without any `workspace_roots` config gate.
 

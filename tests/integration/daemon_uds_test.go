@@ -499,10 +499,10 @@ var _ = Describe("Local UDS daemon lifecycle, Gul I1/I3 bridge, multi-client rac
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		builder := uds.NewDaemonHandlerBuilder("0.2.0", getenv, func() []string { return envSlice }, nil, nil)
+		builder := uds.NewDaemonHandlerBuilder("0.1.0", getenv, func() []string { return envSlice }, nil, nil)
 		errCh := make(chan error, 1)
 		go func() {
-			errCh <- daemon.RunForeground(ctx, paths, "0.2.0", builder)
+			errCh <- daemon.RunForeground(ctx, paths, "0.1.0", builder)
 		}()
 
 		Eventually(func() string {

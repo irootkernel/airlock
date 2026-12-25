@@ -21,7 +21,7 @@
 {
   "schema": "aquarium.describe/v1",
   "tool": "airlock",
-  "tool_version": "v0.2.0",
+  "tool_version": "v0.1.0",
   "instance_id": "<persisted-uuid-from-airlock-home>",
   "peer_check": "uid",
   "api": [

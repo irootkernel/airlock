@@ -66,7 +66,7 @@ type Server struct {
 func NewServer(opts ServerOptions) *Server {
 	toolVer := strings.TrimPrefix(opts.ToolVersion, "v")
 	if toolVer == "" {
-		toolVer = "0.2.0"
+		toolVer = "0.1.0"
 	}
 	nowFn := opts.Now
 	if nowFn == nil {

@@ -242,4 +242,4 @@ Both `<AIRLOCK_HOME>/config.yaml` (managed by `airlock config <show|init|reset>`
   - `scrollback_lines`: positive integer `64..10000` (default `500`)
   - `remote_terminal_enabled`: boolean `false | true` (default `false`)
   - `audit_retention_days`: positive integer `1..365` (default `14`)
-  - *(Upgrade compatibility note (`EPIC-005`): `config init` / `reset` / `show` emit only the 3 supported keys above; when loading a pre-existing `v0.1.0` `config.yaml` on disk, the parser silently ignores a legacy `workspace_roots` entry while still rejecting any other unknown key with `ErrInvalidConfig`.)*
+  - *(Upgrade compatibility note (`EPIC-005`): `config init` / `reset` / `show` emit only the 3 supported keys above; when loading a pre-existing `config.yaml` on disk, the parser silently ignores a legacy `workspace_roots` entry while still rejecting any other unknown key with `ErrInvalidConfig`.)*

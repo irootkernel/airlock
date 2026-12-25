@@ -143,7 +143,7 @@ def verify_tide_conformance(binary: Path, source_root: Path, scratch: Path) -> N
         )
         assert p_ver.returncode == 0 and json.loads(p_ver.stdout) == {
             "name": "airlock",
-            "version": "0.2.0",
+            "version": "0.1.0",
         }
 
         for help_args in (["-h"], ["--help"], ["help"], ["help", "version"]):

@@ -14,7 +14,7 @@
 - **데몬 자체 심층 방어 (`Step-Up` 테이크오버 및 사용자 `pane.create`):** 오직 `Aquarium-Actor: user`만 허용하며 기본 연결은 읽기 전용(`pane.watch`)입니다. 패인 개입(`pane.takeover.acquire`, `pane.input`, `pane.resize`)은 `<AIRLOCK_HOME>/run/stepup.key`(`0600`, `32`바이트, `<= 300s` TTL)로 서명된 `(pane_id, pane_generation)` 바인딩 HMAC 토큰과 단일 입력자 독점 잠금을 강제하며, 만료 시 하위 `herdr` 패인은 살려 둔 채 리스만 즉시 회수합니다. 신규 패인 생성(`POST /api/v1/panes`, `idempotency: "none"`)은 `operation: "pane.create"` 및 6개 실행 결정 필드 `(session_id, workspace_id, target_pane_id, mode, cwd, command)` 1:1 HMAC 바인딩, 앵커 기반 `cwd` 상속·실디렉토리 검증, 인메모리 1회성 `nonce` 소모, TUI `--no-focus` / `hc run --bg --outlive-parent --no-parent` 소유권 이관, 민감정보 없는 `0600` `logs/takeover-audit.jsonl` 기록을 수행합니다.
 - **`TIDE v1.0` (`TIDE-CLI` 및 `TIDE-1`) 네이티브 호환 (`0` MCP):** 전 도구 통일 명령어인 `version`, `doctor`, 3-키 `config` (`scrollback_lines`, `remote_terminal_enabled`, `audit_retention_days`), `daemon`, `context`, `global` 스코프 `clean`과 페어링 스킬 `skills/use-airlock`(`tide-tree-sha256/v1`)을 제공합니다.
 
-## CLI 및 데몬 명령어 (`v0.2.0`)
+## CLI 및 데몬 명령어 (`v0.1.0`)
 
 ```bash
 # TIDE-CLI 및 TIDE-1 인트로스펙션 (무쓰기 읽기 전용)

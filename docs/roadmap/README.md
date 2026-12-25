@@ -121,7 +121,7 @@ Reconcile `skills/use-airlock/` against shipped CLI/daemon envelopes, enroll sys
 
 **Status:** `Completed`
 
-**Target Release:** `v0.2.0`
+**Target Release:** `v0.1.0`
 
 **Depends On:** EPIC-004
 
@@ -131,7 +131,7 @@ Keep `airlock` independent of `tether`, remove the redundant `workspace_roots` c
 
 | Task | Title | Summary | Status | Depends On |
 | --- | --- | --- | --- | --- |
-| TASK-012 | Remove `workspace_roots` config and pane-scoping gate across `config`, `herdr`, `uds`, and `cli` | Delete `internal/herdr/scope.go` (`scope_test.go`), remove `WorkspaceRoots` from `config.Config` and `FormatYAML` (gracefully ignoring legacy `workspace_roots` lines when reading pre-existing `v0.1.0` `config.yaml` files), and bridge all `herdr`-managed terminals directly. | Completed | TASK-011 |
+| TASK-012 | Remove `workspace_roots` config and pane-scoping gate across `config`, `herdr`, `uds`, and `cli` | Delete `internal/herdr/scope.go` (`scope_test.go`), remove `WorkspaceRoots` from `config.Config` and `FormatYAML` (gracefully ignoring legacy `workspace_roots` lines when reading pre-existing `config.yaml` files), and bridge all `herdr`-managed terminals directly. | Completed | TASK-011 |
 | TASK-013 | Introduce canonical `<runtime>:<session>:...` session, workspace, and pane addressing and `RuntimeRouter` | Implement `internal/herdr/address.go` (`core:<session>:<addr>`, `tui:<session>:<ws>:<pane>`, `128`-char ceiling) and `RuntimeRouter` merging active `herdr-tui` and `herdr-core` backends while remaining compatible with `tether` advisory `GET /api/v1/panes/{pane_id}` lock checks. | Completed | TASK-012 |
 | TASK-014 | Reconcile `herdr-core` (`hc 0.1.23+`) input, `foreground.cwd`, `HC_SESSION`, and unsupported CLI resize handling | Prefer `foreground.cwd` over launch `cwd`, route control/navigation keystrokes through `hc keys` and text lines through `hc send --force` (unblocking `blocked` dialog takeover), remove non-existent `hc resize` CLI invocations from `ExecClient` and `fakehc` (`422 TARGET_INCOMPATIBLE`), and project `cwd`/repo-derived `core:<session>:ws_<hash>` workspaces. | Completed | TASK-013 |
 
@@ -139,7 +139,7 @@ Keep `airlock` independent of `tether`, remove the redundant `workspace_roots` c
 
 **Status:** `Completed`
 
-**Target Release:** `v0.2.0`
+**Target Release:** `v0.1.0`
 
 **Depends On:** EPIC-005
 
@@ -156,7 +156,7 @@ Add a non-destructive `herdr-tui` (`herdr 0.9.5+`, protocol 22, `AIRLOCK_HERDR_B
 
 **Status:** `Completed`
 
-**Target Release:** `v0.2.0`
+**Target Release:** `v0.1.0`
 
 **Depends On:** EPIC-005; EPIC-006
 

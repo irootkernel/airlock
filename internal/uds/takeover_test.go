@@ -153,7 +153,7 @@ var _ = Describe("UDS Step-Up HMAC takeover, workspaces.list, filtered panes.lis
 		})
 		Expect(err).NotTo(HaveOccurred())
 
-		builder := uds.NewDaemonHandlerBuilder("0.2.0", nil, nil, clock, bridge)
+		builder := uds.NewDaemonHandlerBuilder("0.1.0", nil, nil, clock, bridge)
 		handler, closer, err := builder(paths, "550e8400-e29b-41d4-a716-446655440000", key, config.DefaultConfig())
 		Expect(err).NotTo(HaveOccurred())
 		defer func() { _ = closer.Close() }()
@@ -315,7 +315,7 @@ var _ = Describe("UDS Step-Up HMAC takeover, workspaces.list, filtered panes.lis
 		})
 		Expect(err).NotTo(HaveOccurred())
 
-		builder := uds.NewDaemonRouterHandlerBuilder("0.2.0", nil, nil, clock, router, nil)
+		builder := uds.NewDaemonRouterHandlerBuilder("0.1.0", nil, nil, clock, router, nil)
 		handler, closer, err := builder(paths, "550e8400-e29b-41d4-a716-446655440000", key, config.DefaultConfig())
 		Expect(err).NotTo(HaveOccurred())
 		defer func() { _ = closer.Close() }()

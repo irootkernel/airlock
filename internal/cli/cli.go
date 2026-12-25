@@ -19,7 +19,7 @@ import (
 )
 
 // Version is the semantic version reported by airlock version surfaces (bare SemVer without leading 'v').
-const Version = "0.2.0"
+const Version = "0.1.0"
 
 // DaemonProbeResult describes a non-mutating read-only liveness check of the local UDS daemon.
 type DaemonProbeResult struct {

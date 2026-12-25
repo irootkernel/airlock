@@ -137,7 +137,7 @@ def test_version_contract_and_skill_digest_zero_access(
             check=False,
         )
         assert human.returncode == 0
-        assert human.stdout == "airlock v0.2.0\n"
+        assert human.stdout == "airlock v0.1.0\n"
         assert human.stderr == ""
 
         as_json = subprocess.run(
@@ -149,7 +149,7 @@ def test_version_contract_and_skill_digest_zero_access(
             check=False,
         )
         assert as_json.returncode == 0
-        assert json.loads(as_json.stdout) == {"name": "airlock", "version": "0.2.0"}
+        assert json.loads(as_json.stdout) == {"name": "airlock", "version": "0.1.0"}
 
         contract_proc = subprocess.run(
             [str(airlock_binary), "version", "--contract", "--json"],

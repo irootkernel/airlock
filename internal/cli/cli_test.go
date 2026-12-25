@@ -40,8 +40,8 @@ func TestVersionAndContractSurfaces(t *testing.T) {
 		if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
 			t.Fatalf("invalid json: %v", err)
 		}
-		if parsed["name"] != "airlock" || parsed["version"] != "0.2.0" {
-			t.Fatalf("expected bare SemVer 0.2.0, got %#v", parsed)
+		if parsed["name"] != "airlock" || parsed["version"] != "0.1.0" {
+			t.Fatalf("expected bare SemVer 0.1.0, got %#v", parsed)
 		}
 	}
 
