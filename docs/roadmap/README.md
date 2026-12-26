@@ -36,6 +36,7 @@ Epic status is independent of child task status. Completing every child task doe
 | EPIC-005 | Remove workspace_roots gate, reconcile hc 0.1.23+ runtime compatibility, and introduce canonical multi-runtime pane addressing | Completed |
 | EPIC-006 | Implement non-destructive herdr-tui (0.9.5+) multi-session, workspace, tab, and pane adapter | Completed |
 | EPIC-007 | Expose workspaces.list hierarchy discovery and stepup.key-verified user pane.create across herdr-tui and herdr-core | Completed |
+| EPIC-008 | Retire herdr-tui and unify on multi-session herdr-core (hc) lifecycle management | Planned |
 
 ## EPIC-000: Independent Tasks
 
@@ -58,7 +59,7 @@ Epic status is independent of child task status. Completing every child task doe
 
 Build the Go `1.27.5` CLI and daemon supervision foundation (`cmd/airlock`, `internal/cli`, `internal/config`, `internal/daemon`, `internal/tide`) conforming to [`docs/specs/tide-and-aquarium-tobe.md`](../specs/tide-and-aquarium-tobe.md), pin Ginkgo v2 + Gomega, implement `airlock version` (bare-SemVer `--json` and 6-surface `--contract --json` with embedded `tide-tree-sha256/v1`), `airlock doctor` (zero-write probe, `status` vs. `service_state: "running" | "stopped"`), `airlock config <show|init|reset>`, `airlock daemon <run|start|stop|restart|status>` (with `Gul D13` `AQUARIUM_CONTEXT` stripping), `airlock clean` (`global`-only scope), and `< 103`-byte `AIRLOCK_HOME` UDS path guards.
 
-**Canonical Outcomes:** [`docs/specs/cli-daemon-and-tide-contract.md`](../specs/cli-daemon-and-tide-contract.md), [`docs/specs/tide-and-aquarium-tobe.md`](../specs/tide-and-aquarium-tobe.md), [`TESTING.md`](../../TESTING.md) ([execution dossier](../todo/TODO-AIRLOCK-V010-MVP.md))
+**Canonical Outcomes:** [`docs/specs/cli-daemon-and-tide-contract.md`](../specs/cli-daemon-and-tide-contract.md), [`docs/specs/tide-and-aquarium-tobe.md`](../specs/tide-and-aquarium-tobe.md), [`TESTING.md`](../../TESTING.md)
 
 | Task | Title | Summary | Status | Depends On |
 | --- | --- | --- | --- | --- |
@@ -76,7 +77,7 @@ Build the Go `1.27.5` CLI and daemon supervision foundation (`cmd/airlock`, `int
 
 Implement `internal/herdr` to discover active `herdr-core` (`hc`) panes without owning their lifecycle, enforce the initial `v0.1.0` registered-workspace & agent-allocated pane allowlist, track deterministic `pane_generation`, parse `OSC 7501` states (`idle`, `working`, `blocked`, `done`, `error`, `unknown`), and correlate `I5` `context_refs[]` (`airlock context`).
 
-**Canonical Outcomes:** [`docs/specs/uds-operations-and-osc7501.md`](../specs/uds-operations-and-osc7501.md) ([execution dossier](../todo/TODO-AIRLOCK-V010-MVP.md))
+**Canonical Outcomes:** [`docs/specs/uds-operations-and-osc7501.md`](../specs/uds-operations-and-osc7501.md)
 
 | Task | Title | Summary | Status | Depends On |
 | --- | --- | --- | --- | --- |
@@ -93,7 +94,7 @@ Implement `internal/herdr` to discover active `herdr-core` (`hc`) panes without 
 
 Deliver the `0600` UDS server (`internal/uds`, `LOCAL_PEERCRED` same-UID guard, `Host: localhost`), Gul `Rev 1.7.0` `I1`/`I2`/`I3` discovery endpoints (`/aquarium/v1/describe`, `/aquarium/v1/operations`), bounded NDJSON read-only `pane.watch`, and `internal/security` (`32`-byte `0600` `stepup.key` `v1.<payload>.<sig>` HMAC-SHA256 verification, single-writer takeover lease, immediate expiry revocation, zero keystroke replay, and redacted `0600` takeover audit log).
 
-**Canonical Outcomes:** [`docs/specs/uds-operations-and-osc7501.md`](../specs/uds-operations-and-osc7501.md), [`docs/specs/stepup-and-takeover-security.md`](../specs/stepup-and-takeover-security.md) ([execution dossier](../todo/TODO-AIRLOCK-V010-MVP.md))
+**Canonical Outcomes:** [`docs/specs/uds-operations-and-osc7501.md`](../specs/uds-operations-and-osc7501.md), [`docs/specs/stepup-and-takeover-security.md`](../specs/stepup-and-takeover-security.md)
 
 | Task | Title | Summary | Status | Depends On |
 | --- | --- | --- | --- | --- |
@@ -110,7 +111,7 @@ Deliver the `0600` UDS server (`internal/uds`, `LOCAL_PEERCRED` same-UID guard, 
 
 Reconcile `skills/use-airlock/` against shipped CLI/daemon envelopes, enroll system-installed `tide` (`v0.1.0`) `TMPDIR=/tmp tide check ./bin/airlock --cli --source-root .` and `hc` compatibility scenarios in `make test-deploy`, and prepare `v0.1.0` release artifacts ready for Aquarium `tool-catalog.json` (`terminal-bridge` soft slot) and post-`INIT-08` Gul `E35+` docking.
 
-**Canonical Outcomes:** [`skills/use-airlock/SKILL.md`](../../skills/use-airlock/SKILL.md), [`docs/ops/release-policy.md`](../ops/release-policy.md), [`CHANGELOG.md`](../../CHANGELOG.md) ([execution dossier](../todo/TODO-AIRLOCK-V010-MVP.md))
+**Canonical Outcomes:** [`skills/use-airlock/SKILL.md`](../../skills/use-airlock/SKILL.md), [`docs/ops/release-policy.md`](../ops/release-policy.md), [`CHANGELOG.md`](../../CHANGELOG.md)
 
 | Task | Title | Summary | Status | Depends On |
 | --- | --- | --- | --- | --- |
@@ -168,3 +169,22 @@ Extend Airlock's strictly user-only (`Aquarium-Actor: user`) Gul `I1`/`I3` UDS s
 | --- | --- | --- | --- | --- |
 | TASK-017 | Extend `airlock.stepup/v1` HMAC verifier and `takeover-audit.jsonl` for user-only `pane.create` target binding | Add `VerifyCreate` enforcing `operation == "pane.create"` bound 1:1 to `(session_id, workspace_id, target_pane_id, mode, cwd, command)` within the `<= 300s` TTL ceiling with in-memory one-time `nonce` consumption, rejecting cross-operation or mismatched-field replay, preserving `Aquarium-Actor: user` exclusivity, and logging redacted `pane_created` events to `takeover-audit.jsonl`. | Completed | TASK-014; TASK-016 |
 | TASK-018 | Serve `workspaces.list`, filtered `panes.list`, and `pane.create` UDS operations, update `doctor`/`context`/skill, and pass `tide check` | Expose `GET /api/v1/workspaces`, `?runtime=&session_id=&workspace_id=` on `GET /api/v1/panes`, and `POST /api/v1/panes` (`idempotency: "none"` with anchored `cwd` inheritance & canonical directory validation; reconcile lost responses via `sessions.list`/`panes.list`), update `AQCB` digest, dual-runtime `airlock doctor` & `airlock context`, `README*.md`, and `skills/use-airlock` (`make gen`), and pass `make test` + `make test-deploy`. | Completed | TASK-017 |
+
+## EPIC-008: Retire `herdr-tui` and Unify on Multi-Session `herdr-core` (`hc`) Lifecycle Management
+
+**Status:** `Planned`
+
+**Target Release:** `v0.1.0`
+
+**Depends On:** EPIC-005; EPIC-007
+
+Retire legacy `herdr-tui` (`internal/herdr/{tui_bridge,tui_client}.go`, `tests/integration/fakeherdr/`, and `tui:*` addressing) across Airlock and unify on single-runtime `herdr-core` (`hc 0.1.23+`) multi-session lifecycle management over Mac-local UDS (`~/.root-kernel/airlock/run/airlock.sock`): non-starting `AF_UNIX` JSON-RPC 2.0 (`hello` -> `server.status`) `sessions.list` discovery of `running` and `stopped` sessions (`is_default`, `deletable`), per-session `HC_SESSION=<session>` routing across all pane operations with `HC_SOCKET`/`HC_TERMINAL_*`/`AQUARIUM_CONTEXT`/`HERDR_*` scrubbed, `stepup.key`-authenticated `POST /api/v1/sessions` (`session.create`, `class: "action"`, `HC_SESSION=<name> hc server start --json`), `stepup.key`-authenticated `DELETE /api/v1/sessions/{session_id}` (`session.delete`, `class: "destructive"`, enforcing an unconditional `403 DEFAULT_SESSION_PROTECTED` guard on `default`, `409 SESSION_NOT_EMPTY` unless `force: true`, and `park` vs. `purge`), `[C] <role>-<id>` projection from `hc` `c-<role>-<id>` names and `subagent_pane=1` labels, and `herdr-core-sessions/v1` (`TIDE-1A`) + `herdr-core-sessions` (`/aquarium/v1/describe`) advertisement for Airlock's consolidated single `v0.1.0` Sync Window 1 release.
+
+**Detailed SOT:** [Single herdr-core runtime and multi-session lifecycle execution dossier](../todo/TODO-HERDR-CORE-MULTI-SESSION-UNIFICATION.md)
+
+| Task | Title | Summary | Status | Depends On |
+| --- | --- | --- | --- | --- |
+| TASK-019 | Retire `herdr-tui` adapter/addressing and implement non-starting `AF_UNIX` multi-session `herdr-core` discovery & routing | Delete `internal/herdr/{tui_bridge,tui_bridge_test,tui_client}.go`, `tests/integration/fakeherdr/`, `AIRLOCK_HERDR_BIN`, and `tui:*` routing; standardize `core:<session>:...` identifiers and replace single-session `SessionName()` pinning in `ExecClient`/`Bridge` with per-call `HC_SESSION=<session>` routing (`HC_SOCKET`, `HC_TERMINAL_*`, `AQUARIUM_CONTEXT`, and `HERDR_*` scrubbed on every `hc` invocation); scan regular non-symlink session directories matching `^[a-z0-9][a-z0-9_-]{0,27}$` (`<= 103`-byte `<name>/<name>.sock` `sun_path` budget) under `${XDG_STATE_HOME:-~/.local/state}/herdr-core/` via non-starting `AF_UNIX` JSON-RPC 2.0 (`hello` -> `server.status`) probes reporting `running`/`stopped`, `is_default`, `deletable`, and `[C] <role>-<id>` metadata projected from `hc` `^c-` names and `subagent_pane=1` / `herdr.space` / `herdr.tab` labels across `sessions.list` and `airlock doctor`. | Planned | TASK-014; TASK-018 |
+| TASK-020 | Extend `airlock.stepup/v1` HMAC verification and audit logging for `session.create` and `default`-protected `session.delete` | Add one-time `nonce` HMAC token verifiers (`<= 300s` TTL) binding `operation == "session.create"` to `session_name` (`^[a-z0-9][a-z0-9_-]{0,27}$` + `config.ValidateSocketPathBudget` `<= 103` B, forbidding `.`, `..`, and path separators) and `operation == "session.delete"` to `(session_id, mode, force)`, enforce the unconditional pre-check `403 DEFAULT_SESSION_PROTECTED` refusal on `default` / `core:default` / `default.sock`, and record redacted `session_created` / `session_deleted` audit events in `takeover-audit.jsonl`. | Planned | TASK-017; TASK-019 |
+| TASK-021 | Serve `session.create` and `session.delete` UDS operations, align `core:<session>:...` pane routing, and refresh `describe` & `AQCB` manifests | Expose `POST /api/v1/sessions` (`class: "action"`, `409 SESSION_ALREADY_RUNNING`, scrubbed `HC_SESSION=<name> hc server start --json` + socket readiness verification) and `DELETE /api/v1/sessions/{session_id}` (`class: "destructive"`, `403 DEFAULT_SESSION_PROTECTED`, `409 SESSION_NOT_EMPTY` when `live_panes > 0 && !force`, scrubbed `HC_SESSION=<name> hc server stop --json`, `Lstat`-guarded `park`/`purge`), scope `runHC` safety guards to allow `server start` and non-`default` `server stop` solely through `stepup.key`-verified lifecycle calls (keeping `default` `stop` and `kill`/`rm`/`resize` blocked), route `pane.status`, `pane.watch`, `pane.takeover.*`, `pane.input`, and `pane.create` per target `core:<session>:<addr>` (requiring `running` sessions on `pane.create`, dropping `?runtime=` filters), and update `GET /aquarium/v1/describe` (`internal/uds/manifest.go` & `internal/daemon/daemon.go` `"herdr-dual-runtime"` -> `"herdr-core-sessions"`), `/aquarium/v1/operations` + `AQCB`, and `herdr-core-sessions/v1`. | Planned | TASK-019; TASK-020 |
+| TASK-022 | Qualify multi-session `fakehc` suites, regenerate paired `use-airlock` skill, sync canonical specs/ops/architecture docs, and pass Make gates | Extend `fakehc` and `daemon_uds_test.go` / `test_cli_bootstrap.py` for multi-session `list`/`create`/`delete` (`default` protection, `HC_SOCKET` inheritance scrubbing, `SESSION_NOT_EMPTY`, `park`/`purge`, non-`default` `pane.status`/`watch`/`takeover`/`input`/`create`, and `tether` `GET /api/v1/panes/core:<session>:<addr>` lock checks), run `make gen` for `skills/use-airlock` `tide-tree-sha256/v1` parity, author `ADR-0003` (multi-session `herdr-core` lifecycle) and update `AGENTS.md` (`<= 12,288` B), `internal/AGENTS.md`, `TESTING.md`, `docs/architecture/README.md`, `docs/specs/*`, `docs/ops/README.md`, `docs/ops/daemon-and-socket-runbook.md`, `docs/ops/release-policy.md` (`M-12A` `Gul E36+`), `README*.md`, and `CHANGELOG.md`, and pass `make test` and `make test-deploy` (`tide check --cli`). | Planned | TASK-021 |

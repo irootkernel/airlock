@@ -35,7 +35,7 @@ The Go binary version constant (`internal/cli`) and paired skill digest own the 
 - Review [Architecture decision records](architecture-decision-records/README.md) (`ADR-0001`–`ADR-0002`) for why `airlock` runs as an external local UDS daemon rather than embedding PTY state inside `Gul` or exposing an MCP server.
 - Follow [Implementation tips](implementation-tips/README.md) and [Testing and releasing](implementation-tips/testing-and-releasing.md) when modifying UDS handlers, `hc` adapters, or release artifacts.
 - Use [Operations](ops/README.md) for the [Local UDS daemon and socket recovery runbook](ops/daemon-and-socket-runbook.md) and the normative [Release policy](ops/release-policy.md).
-- Check the [Roadmap](roadmap/README.md) for delivery state, [TODO and work dossiers](todo/README.md) for the active `v0.1.0` MVP dossier and post-`INIT-08` `Gul` docking candidates, and [Deferred feedback](deferred-feedback/README.md) for postponed minor items.
+- Check the [Roadmap](roadmap/README.md) for delivery state, [TODO and work dossiers](todo/README.md) for the active `EPIC-008` execution dossier and post-`INIT-08` `Gul` docking candidates, and [Deferred feedback](deferred-feedback/README.md) for postponed minor items.
 
 ## Directory Agent Guidance Coverage
 
