@@ -83,12 +83,10 @@ func startFakeHCSession(xdgState, sessionName string, initial map[string]any) (s
 	out, err := cmd.CombinedOutput()
 	Expect(err).NotTo(HaveOccurred(), "fakehc server start %s failed: %s", sessionName, string(out))
 	var st struct {
-		Core struct {
-			PID int `json:"pid"`
-		} `json:"core"`
+		PID int `json:"pid"`
 	}
 	Expect(json.Unmarshal(out, &st)).To(Succeed())
-	return stateFile, sockPath, st.Core.PID
+	return stateFile, sockPath, st.PID
 }
 
 func stopFakeHCSession(xdgState, sessionName string) {

@@ -329,32 +329,66 @@ func (c *ExecClient) ServerStatus(ctx context.Context, sessionName string) (Core
 	var resp struct {
 		Running bool     `json:"running"`
 		Core    CoreInfo `json:"core"`
+		PID     int      `json:"pid"`
+		Version string   `json:"version"`
 	}
-	if err := json.Unmarshal(out, &resp); err != nil || !resp.Running {
+	if err := json.Unmarshal(out, &resp); err != nil {
+		return CoreInfo{}, ErrUnavailable
+	}
+	pid := resp.PID
+	if pid == 0 {
+		pid = resp.Core.PID
+	}
+	ver := resp.Version
+	if ver == "" {
+		ver = resp.Core.Version
+	}
+	if !resp.Running && (resp.Core.ID == "" || pid <= 0) {
 		return CoreInfo{}, ErrUnavailable
 	}
 	if resp.Core.ID == "" {
 		resp.Core.ID = "core_" + sessionName
 	}
-	return resp.Core, nil
+	return CoreInfo{
+		ID:      resp.Core.ID,
+		PID:     pid,
+		Version: ver,
+	}, nil
 }
 
-// ListTerminals queries 'hc ls --json' for sessionName and enriches live entries missing foreground metadata.
+// ListTerminals queries 'hc ls --json' for sessionName and enriches live entries missing full metadata.
 func (c *ExecClient) ListTerminals(ctx context.Context, sessionName string) ([]RawTerminal, error) {
 	out, err := c.runHC(ctx, sessionName, "ls", "--json")
 	if err != nil {
 		return nil, ErrUnavailable
 	}
+	trimmed := bytes.TrimSpace(out)
 	var list []RawTerminal
-	if err := json.Unmarshal(out, &list); err != nil {
-		return nil, fmt.Errorf("decode hc ls --json: %w", err)
+	if bytes.HasPrefix(trimmed, []byte("{")) {
+		var wrapped struct {
+			Terminals []RawTerminal `json:"terminals"`
+		}
+		if err := json.Unmarshal(trimmed, &wrapped); err != nil {
+			return nil, fmt.Errorf("decode hc ls --json: %w", err)
+		}
+		if wrapped.Terminals != nil {
+			list = wrapped.Terminals
+		} else {
+			list = []RawTerminal{}
+		}
+	} else {
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return nil, fmt.Errorf("decode hc ls --json: %w", err)
+		}
 	}
 	for i := range list {
-		if list[i].Foreground == nil && (list[i].State == "" || list[i].State == "live") && ValidateLocalAddress(list[i].Address) == nil {
+		if (list[i].State == "" || list[i].State == "live") &&
+			(list[i].Foreground == nil || list[i].CreatedMs == 0 || list[i].PID == 0) &&
+			ValidateLocalAddress(list[i].Address) == nil {
 			if detailOut, getErr := c.runHC(ctx, sessionName, "get", list[i].Address, "--json"); getErr == nil {
 				var detailed RawTerminal
-				if json.Unmarshal(detailOut, &detailed) == nil && detailed.Foreground != nil {
-					list[i].Foreground = detailed.Foreground
+				if json.Unmarshal(detailOut, &detailed) == nil && detailed.Address != "" {
+					list[i] = detailed
 				}
 			}
 		}

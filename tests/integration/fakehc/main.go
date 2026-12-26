@@ -198,13 +198,23 @@ func run(args []string) int {
 				_, _ = fmt.Fprintln(os.Stdout, `{"running":false}`)
 				return 1
 			}
+			live := 0
+			finished := 0
+			for _, p := range st.Panes {
+				if p.State == "" || p.State == "live" {
+					live++
+				} else {
+					finished++
+				}
+			}
 			out := map[string]any{
-				"running": true,
 				"core": map[string]any{
-					"id":      st.CoreID,
-					"pid":     st.CorePID,
-					"version": st.Version,
+					"id": st.CoreID,
 				},
+				"pid":      st.CorePID,
+				"version":  st.Version,
+				"live":     live,
+				"finished": finished,
 			}
 			_ = json.NewEncoder(os.Stdout).Encode(out)
 			return 0
@@ -223,13 +233,21 @@ func run(args []string) int {
 		if err != nil || !st.Running {
 			return 1
 		}
-		// Emulate hc 0.1.23: hc ls omits foreground metadata while hc get includes foreground.cwd.
+		// Emulate hc 0.1.23: hc ls returns {"hidden_finished":0,"terminals":[...]} omitting detail fields present on hc get.
 		listed := make([]paneEntry, len(st.Panes))
 		copy(listed, st.Panes)
 		for i := range listed {
 			listed[i].Foreground = nil
+			listed[i].CreatedMs = 0
+			listed[i].PID = 0
+			listed[i].ProgramStartedMs = 0
+			listed[i].Labels = nil
+			listed[i].Status = nil
 		}
-		_ = json.NewEncoder(os.Stdout).Encode(listed)
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"hidden_finished": 0,
+			"terminals":       listed,
+		})
 		return 0
 
 	case "get":
@@ -569,12 +587,13 @@ func handleServerStart(sessionName, stateBase, statePath, sockPath string, args 
 	}
 
 	out := map[string]any{
-		"running": true,
 		"core": map[string]any{
-			"id":      coreID,
-			"pid":     childPID,
-			"version": ver,
+			"id": coreID,
 		},
+		"pid":      childPID,
+		"version":  ver,
+		"live":     0,
+		"finished": 0,
 	}
 	_ = json.NewEncoder(os.Stdout).Encode(out)
 	return 0

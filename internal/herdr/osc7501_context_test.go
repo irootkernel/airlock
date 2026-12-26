@@ -930,4 +930,58 @@ var _ = Describe("Session delete safety regressions (F1, F3)", func() {
 			Expect(res.Deleted).To(BeTrue(), tc.name)
 		}
 	})
+
+	It("decodes real hc 0.1.23 object-wrapped ls --json with full get enrichment and server status --json without running flag", func() {
+		tmpDir, err := os.MkdirTemp("/tmp", "al-hc23-*")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(tmpDir) })
+
+		script := filepath.Join(tmpDir, "hc-mock")
+		scriptBody := `#!/bin/sh
+case "$1" in
+  server)
+    printf '{"core":{"id":"core_real23","name":"mac"},"finished":0,"live":1,"pid":9123,"version":"0.1.23"}\n'
+    ;;
+  ls)
+    printf '{"hidden_finished":0,"terminals":[{"address":"t1","agent":"sh","cwd":"/tmp","name":"c-worker","state":"live","turn":0}]}\n'
+    ;;
+  get)
+    printf '{"address":"t1","argv":["/bin/sh"],"created_ms":1798298747578,"cwd":"/tmp","foreground":{"cwd":"/tmp/fg"},"labels":{"subagent_pane":"1"},"name":"c-worker","pid":9999,"reported":true,"state":"live","status":{"state":"blocked","app":"claude"},"turn":2}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`
+		Expect(os.WriteFile(script, []byte(scriptBody), 0o700)).To(Succeed())
+
+		ec := herdr.NewExecClient(func(k string) string {
+			switch k {
+			case "AIRLOCK_HC_BIN":
+				return script
+			case "XDG_STATE_HOME":
+				return filepath.Join(tmpDir, "state")
+			default:
+				return ""
+			}
+		}, func() []string { return nil })
+
+		info, err := ec.ServerStatus(context.Background(), "default")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(info.ID).To(Equal("core_real23"))
+		Expect(info.PID).To(Equal(9123))
+		Expect(info.Version).To(Equal("0.1.23"))
+
+		terms, err := ec.ListTerminals(context.Background(), "default")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(terms).To(HaveLen(1))
+		Expect(terms[0].Address).To(Equal("t1"))
+		Expect(terms[0].CreatedMs).To(Equal(int64(1798298747578)))
+		Expect(terms[0].PID).To(Equal(9999))
+		Expect(terms[0].Reported).To(BeTrue())
+		Expect(terms[0].Labels["subagent_pane"]).To(Equal("1"))
+		Expect(terms[0].Status).NotTo(BeNil())
+		Expect(terms[0].Status.State).To(Equal("blocked"))
+		Expect(terms[0].EffectiveCwd()).To(Equal("/tmp/fg"))
+	})
 })
