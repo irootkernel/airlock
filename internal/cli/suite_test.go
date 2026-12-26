@@ -27,16 +27,17 @@ type stubHerdrClient struct {
 
 func (s stubHerdrClient) DiscoverSessions(context.Context) ([]herdr.DiscoveredSession, error) {
 	return []herdr.DiscoveredSession{{
-		SessionName: "default",
-		SessionID:   "core:default",
-		State:       "running",
-		IsDefault:   true,
-		Deletable:   false,
-		CoreID:      "core_test",
-		PID:         100,
-		Version:     "0.1.22",
-		LivePanes:   len(s.terms),
-		TotalPanes:  len(s.terms),
+		SessionName:    "default",
+		SessionID:      "core:default",
+		State:          "running",
+		IsDefault:      true,
+		Deletable:      false,
+		CoreID:         "core_test",
+		PID:            100,
+		Version:        "0.1.22",
+		LivePanes:      len(s.terms),
+		LivePanesKnown: true,
+		TotalPanes:     len(s.terms),
 	}}, nil
 }
 

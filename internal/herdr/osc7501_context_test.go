@@ -45,16 +45,17 @@ func (f *fakeHerdrClient) DiscoverSessions(context.Context) ([]herdr.DiscoveredS
 		}}, nil
 	}
 	return []herdr.DiscoveredSession{{
-		SessionName: "default",
-		SessionID:   "core:default",
-		State:       "running",
-		IsDefault:   true,
-		Deletable:   false,
-		CoreID:      f.core.ID,
-		PID:         f.core.PID,
-		Version:     f.core.Version,
-		LivePanes:   len(f.terminals),
-		TotalPanes:  len(f.terminals),
+		SessionName:    "default",
+		SessionID:      "core:default",
+		State:          "running",
+		IsDefault:      true,
+		Deletable:      false,
+		CoreID:         f.core.ID,
+		PID:            f.core.PID,
+		Version:        f.core.Version,
+		LivePanes:      len(f.terminals),
+		LivePanesKnown: true,
+		TotalPanes:     len(f.terminals),
 	}}, nil
 }
 
@@ -737,5 +738,196 @@ var _ = Describe("Single-runtime herdr-core addressing, AF_UNIX discovery, input
 		Expect(res.Deleted).To(BeTrue())
 		_, statErr := os.Stat(betaDir)
 		Expect(os.IsNotExist(statErr)).To(BeTrue())
+	})
+})
+
+type lifecycleFakeHerdrClient struct {
+	fakeHerdrClient
+	stopFn func(sessionName string) error
+}
+
+func (l *lifecycleFakeHerdrClient) StartSession(context.Context, string) error {
+	return nil
+}
+
+func (l *lifecycleFakeHerdrClient) StopSession(_ context.Context, sessionName string) error {
+	if l.stopFn != nil {
+		return l.stopFn(sessionName)
+	}
+	return nil
+}
+
+func startRawStatusMockSocket(sockPath string, statusResult map[string]any) func() {
+	Expect(os.MkdirAll(filepath.Dir(sockPath), 0o700)).To(Succeed())
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	Expect(err).NotTo(HaveOccurred())
+	Expect(os.Chmod(sockPath, 0o600)).To(Succeed())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				r := bufio.NewReader(conn)
+				for {
+					line, rErr := r.ReadBytes('\n')
+					if rErr != nil {
+						return
+					}
+					var req struct {
+						ID     int    `json:"id"`
+						Method string `json:"method"`
+					}
+					if json.Unmarshal(line, &req) != nil {
+						return
+					}
+					var resp map[string]any
+					switch req.Method {
+					case "hello":
+						resp = map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"generation": 1, "version": "0.1.23"}}
+					case "server.status":
+						resp = map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": statusResult}
+					default:
+						return
+					}
+					raw, _ := json.Marshal(resp)
+					_, _ = conn.Write(append(raw, '\n'))
+				}
+			}(c)
+		}
+	}()
+	return func() {
+		_ = ln.Close()
+		<-done
+		_ = os.Remove(sockPath)
+	}
+}
+
+var _ = Describe("Session delete safety regressions (F1, F3)", func() {
+	It("retains unconfirmed stopping PID across DeleteSession retries until process exits", func() {
+		xdgBase, err := os.MkdirTemp("/tmp", "al-f1-*")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(xdgBase) })
+
+		stateDir := filepath.Join(xdgBase, "herdr-core")
+		sessDir := filepath.Join(stateDir, "gamma")
+		sockPath := filepath.Join(sessDir, "gamma.sock")
+		Expect(os.MkdirAll(sessDir, 0o700)).To(Succeed())
+
+		child := exec.Command("sleep", "30")
+		Expect(child.Start()).To(Succeed())
+		childPID := child.Process.Pid
+		childExited := false
+		DeferCleanup(func() {
+			if !childExited {
+				_ = child.Process.Kill()
+				_, _ = child.Process.Wait()
+			}
+		})
+
+		stopSock := startRawStatusMockSocket(sockPath, map[string]any{
+			"core":     map[string]any{"id": "core_gamma", "version": "0.1.23"},
+			"pid":      childPID,
+			"version":  "0.1.23",
+			"live":     0,
+			"finished": 0,
+		})
+
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		client := &lifecycleFakeHerdrClient{
+			stopFn: func(string) error {
+				// Simulate socket disappearing while the daemon PID is still alive and request cancels.
+				stopSock()
+				cancel()
+				return nil
+			},
+		}
+		bridge := herdr.NewBridge(client, staticGitResolver{}, func(p string) (string, error) { return p, nil }, time.Now)
+		bridge.Getenv = func(k string) string {
+			if k == "XDG_STATE_HOME" {
+				return xdgBase
+			}
+			return ""
+		}
+
+		// First delete cancels after socket disappears; PID is still alive so dir must remain.
+		_, err = bridge.DeleteSession(cancelCtx, herdr.DeleteSessionParams{SessionName: "gamma", Mode: "purge", Force: true})
+		Expect(err).To(MatchError(herdr.ErrUnavailable))
+		_, statErr := os.Stat(sessDir)
+		Expect(statErr).NotTo(HaveOccurred())
+
+		// Retry while child PID is still alive must still fail closed and keep dir.
+		retryCtx, retryCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer retryCancel()
+		_, err = bridge.DeleteSession(retryCtx, herdr.DeleteSessionParams{SessionName: "gamma", Mode: "purge", Force: true})
+		Expect(err).To(MatchError(herdr.ErrUnavailable))
+		_, statErr = os.Stat(sessDir)
+		Expect(statErr).NotTo(HaveOccurred())
+
+		// Once the daemon PID exits, purge retry succeeds and removes the dir.
+		Expect(child.Process.Kill()).To(Succeed())
+		_, _ = child.Process.Wait()
+		childExited = true
+
+		res, err := bridge.DeleteSession(context.Background(), herdr.DeleteSessionParams{SessionName: "gamma", Mode: "purge", Force: true})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.Deleted).To(BeTrue())
+		_, statErr = os.Stat(sessDir)
+		Expect(os.IsNotExist(statErr)).To(BeTrue())
+	})
+
+	It("fails closed when server.status omits, nulls, or sends negative live pane counts", func() {
+		xdgBase, err := os.MkdirTemp("/tmp", "al-f3-*")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(xdgBase) })
+
+		stateDir := filepath.Join(xdgBase, "herdr-core")
+		getenv := func(k string) string {
+			if k == "XDG_STATE_HOME" {
+				return xdgBase
+			}
+			return ""
+		}
+
+		cases := []struct {
+			name   string
+			status map[string]any
+		}{
+			{"missing-live", map[string]any{"core": map[string]any{"id": "core_m", "version": "0.1.23"}, "pid": os.Getpid(), "version": "0.1.23", "finished": 0}},
+			{"null-live", map[string]any{"core": map[string]any{"id": "core_n", "version": "0.1.23"}, "pid": os.Getpid(), "version": "0.1.23", "live": nil, "finished": 0}},
+			{"neg-live", map[string]any{"core": map[string]any{"id": "core_g", "version": "0.1.23"}, "pid": os.Getpid(), "version": "0.1.23", "live": -1, "finished": 0}},
+		}
+
+		for _, tc := range cases {
+			sessDir := filepath.Join(stateDir, tc.name)
+			sockPath := filepath.Join(sessDir, tc.name+".sock")
+			stopSock := startRawStatusMockSocket(sockPath, tc.status)
+
+			probe := herdr.ProbeSessionSocket(context.Background(), sockPath)
+			Expect(probe.Reachable).To(BeTrue(), tc.name)
+			Expect(probe.LivePanesKnown).To(BeFalse(), tc.name)
+
+			client := &lifecycleFakeHerdrClient{
+				stopFn: func(string) error {
+					stopSock()
+					return nil
+				},
+			}
+			bridge := herdr.NewBridge(client, staticGitResolver{}, func(p string) (string, error) { return p, nil }, time.Now)
+			bridge.Getenv = getenv
+
+			_, err := bridge.DeleteSession(context.Background(), herdr.DeleteSessionParams{SessionName: tc.name, Mode: "purge", Force: false})
+			Expect(err).To(MatchError(herdr.ErrUnavailable), tc.name)
+
+			// Force=true proceeds even when live count is unknown.
+			res, err := bridge.DeleteSession(context.Background(), herdr.DeleteSessionParams{SessionName: tc.name, Mode: "purge", Force: true})
+			Expect(err).NotTo(HaveOccurred(), tc.name)
+			Expect(res.Deleted).To(BeTrue(), tc.name)
+		}
 	})
 })

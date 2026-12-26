@@ -33,6 +33,7 @@ type SessionProbeResult struct {
 	PID               int
 	Version           string
 	LivePanes         int
+	LivePanesKnown    bool
 	TotalPanes        int
 	SocketPath        string
 	Error             string
@@ -40,17 +41,18 @@ type SessionProbeResult struct {
 
 // DiscoveredSession describes a herdr-core session discovered read-only under the local state directory.
 type DiscoveredSession struct {
-	SessionName string
-	SessionID   string
-	State       string
-	IsDefault   bool
-	Deletable   bool
-	CoreID      string
-	PID         int
-	Version     string
-	LivePanes   int
-	TotalPanes  int
-	SocketPath  string
+	SessionName    string
+	SessionID      string
+	State          string
+	IsDefault      bool
+	Deletable      bool
+	CoreID         string
+	PID            int
+	Version        string
+	LivePanes      int
+	LivePanesKnown bool
+	TotalPanes     int
+	SocketPath     string
 }
 
 // ResolveHerdrCoreStateDir resolves <XDG_STATE_HOME>/herdr-core when XDG_STATE_HOME is set,
@@ -255,8 +257,8 @@ func ProbeSessionSocket(ctx context.Context, sockPath string) SessionProbeResult
 			} `json:"core"`
 			PID      int    `json:"pid"`
 			Version  string `json:"version"`
-			Live     int    `json:"live"`
-			Finished int    `json:"finished"`
+			Live     *int   `json:"live"`
+			Finished *int   `json:"finished"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(statusLine, &statusResp); err != nil {
@@ -288,13 +290,15 @@ func ProbeSessionSocket(ctx context.Context, sockPath string) SessionProbeResult
 		ver = helloResp.Result.Version
 	}
 
-	live := statusResp.Result.Live
-	if live < 0 {
-		live = 0
+	live := 0
+	liveKnown := false
+	if statusResp.Result.Live != nil && *statusResp.Result.Live >= 0 {
+		live = *statusResp.Result.Live
+		liveKnown = true
 	}
-	finished := statusResp.Result.Finished
-	if finished < 0 {
-		finished = 0
+	finished := 0
+	if statusResp.Result.Finished != nil && *statusResp.Result.Finished >= 0 {
+		finished = *statusResp.Result.Finished
 	}
 
 	res.Reachable = true
@@ -302,6 +306,7 @@ func ProbeSessionSocket(ctx context.Context, sockPath string) SessionProbeResult
 	res.PID = statusResp.Result.PID
 	res.Version = ver
 	res.LivePanes = live
+	res.LivePanesKnown = liveKnown
 	res.TotalPanes = live + finished
 	return res
 }
@@ -383,6 +388,7 @@ func DiscoverSessions(ctx context.Context, getenv func(string) string) ([]Discov
 				ds.PID = probe.PID
 				ds.Version = probe.Version
 				ds.LivePanes = probe.LivePanes
+				ds.LivePanesKnown = probe.LivePanesKnown
 				ds.TotalPanes = probe.TotalPanes
 			}
 		}

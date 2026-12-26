@@ -515,6 +515,8 @@ func (s *Server) handlePaneTakeover(w http.ResponseWriter, r *http.Request, pane
 
 	switch r.Method {
 	case http.MethodPost:
+		unlockSession := s.router.LockPaneSession(paneID)
+		defer unlockSession()
 		pane, err := s.router.GetPane(r.Context(), paneID, s.leaseLookup)
 		if err != nil {
 			writeHerdrError(w, err, hdr.RequestID)
@@ -565,6 +567,9 @@ func (s *Server) handlePaneInput(w http.ResponseWriter, r *http.Request, paneID 
 		return
 	}
 
+	unlockSession := s.router.LockPaneSession(paneID)
+	defer unlockSession()
+
 	pane, err := s.router.GetPane(r.Context(), paneID, s.leaseLookup)
 	if err != nil {
 		writeHerdrError(w, err, hdr.RequestID)
@@ -601,6 +606,9 @@ func (s *Server) handlePaneResize(w http.ResponseWriter, r *http.Request, paneID
 		writeEnvelopeAPIError(w, invalidReq(readErr.Error()), hdr.RequestID)
 		return
 	}
+
+	unlockSession := s.router.LockPaneSession(paneID)
+	defer unlockSession()
 
 	pane, err := s.router.GetPane(r.Context(), paneID, s.leaseLookup)
 	if err != nil {

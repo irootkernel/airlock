@@ -101,10 +101,43 @@ type Bridge struct {
 	Now         func() time.Time
 	Getenv      func(string) string
 
-	mu           sync.Mutex
-	oscStates    map[paneStatusKey]OSC7501Status
-	sessionMu    sync.Mutex
-	sessionLocks map[string]*sync.Mutex
+	mu              sync.Mutex
+	oscStates       map[paneStatusKey]OSC7501Status
+	sessionMu       sync.Mutex
+	sessionLocks    map[string]*sync.Mutex
+	pendingStopPIDs map[string]int
+}
+
+// LockSession acquires the per-session serialization mutex and returns its unlock function.
+func (b *Bridge) LockSession(name string) func() {
+	return b.lockSession(name)
+}
+
+func (b *Bridge) getPendingStopPID(name string) int {
+	b.sessionMu.Lock()
+	defer b.sessionMu.Unlock()
+	if b.pendingStopPIDs == nil {
+		return 0
+	}
+	return b.pendingStopPIDs[name]
+}
+
+func (b *Bridge) setPendingStopPID(name string, pid int) {
+	if pid <= 0 {
+		return
+	}
+	b.sessionMu.Lock()
+	if b.pendingStopPIDs == nil {
+		b.pendingStopPIDs = make(map[string]int)
+	}
+	b.pendingStopPIDs[name] = pid
+	b.sessionMu.Unlock()
+}
+
+func (b *Bridge) clearPendingStopPID(name string) {
+	b.sessionMu.Lock()
+	delete(b.pendingStopPIDs, name)
+	b.sessionMu.Unlock()
 }
 
 func (b *Bridge) lockSession(name string) func() {
@@ -201,6 +234,12 @@ func (b *Bridge) CreateSession(ctx context.Context, params CreateSessionParams) 
 	} else if !probe.DefinitelyStopped {
 		return SessionSummary{}, ErrUnavailable
 	}
+	if pending := b.getPendingStopPID(params.SessionName); pending > 0 && pending != os.Getpid() {
+		if kErr := syscall.Kill(pending, 0); kErr == nil || !errors.Is(kErr, syscall.ESRCH) {
+			return SessionSummary{}, ErrUnavailable
+		}
+		b.clearPendingStopPID(params.SessionName)
+	}
 	if discovered, dErr := b.Client.DiscoverSessions(ctx); dErr == nil {
 		for _, s := range discovered {
 			if s.SessionName == params.SessionName && s.State == "running" {
@@ -290,12 +329,14 @@ func (b *Bridge) DeleteSession(ctx context.Context, params DeleteSessionParams) 
 
 	running := false
 	livePanes := 0
+	liveKnown := false
 	daemonPID := 0
 	foundInDiscovery := false
 	probe := ProbeSessionSocket(ctx, sockPath)
 	if probe.Reachable {
 		running = true
 		livePanes = probe.LivePanes
+		liveKnown = probe.LivePanesKnown
 		daemonPID = probe.PID
 	}
 	if discovered, dErr := b.Client.DiscoverSessions(ctx); dErr == nil {
@@ -304,8 +345,15 @@ func (b *Bridge) DeleteSession(ctx context.Context, params DeleteSessionParams) 
 				foundInDiscovery = true
 				if s.State == "running" {
 					running = true
-					if s.LivePanes > livePanes {
-						livePanes = s.LivePanes
+					if s.LivePanesKnown {
+						if !probe.Reachable {
+							liveKnown = true
+						}
+						if s.LivePanes > livePanes {
+							livePanes = s.LivePanes
+						}
+					} else if !probe.Reachable {
+						liveKnown = false
 					}
 					if daemonPID == 0 && s.PID > 0 {
 						daemonPID = s.PID
@@ -315,18 +363,26 @@ func (b *Bridge) DeleteSession(ctx context.Context, params DeleteSessionParams) 
 			}
 		}
 	}
+	if daemonPID == 0 {
+		daemonPID = b.getPendingStopPID(params.SessionName)
+	}
 	if !running && !probe.DefinitelyStopped {
 		return DeleteSessionResult{}, ErrUnavailable
 	}
-	if !running && !dirExists && !foundInDiscovery {
+	if !running && !dirExists && !foundInDiscovery && daemonPID == 0 {
 		return DeleteSessionResult{}, ErrSessionNotFound
 	}
 
 	canonicalID := FormatSessionID(RuntimeCore, params.SessionName)
-	if running && livePanes > 0 && !params.Force {
-		return DeleteSessionResult{}, &SessionNotEmptyError{
-			SessionID: canonicalID,
-			LivePanes: livePanes,
+	if running && !params.Force {
+		if !liveKnown {
+			return DeleteSessionResult{}, ErrUnavailable
+		}
+		if livePanes > 0 {
+			return DeleteSessionResult{}, &SessionNotEmptyError{
+				SessionID: canonicalID,
+				LivePanes: livePanes,
+			}
 		}
 	}
 
@@ -346,9 +402,14 @@ func (b *Bridge) DeleteSession(ctx context.Context, params DeleteSessionParams) 
 	}
 
 	if running {
+		if daemonPID > 0 {
+			b.setPendingStopPID(params.SessionName, daemonPID)
+		}
 		if err := lc.StopSession(ctx, params.SessionName); err != nil {
 			return DeleteSessionResult{}, err
 		}
+	}
+	if running || daemonPID > 0 {
 		deadline := time.Now().Add(3 * time.Second)
 		for {
 			stopProbe := ProbeSessionSocket(ctx, sockPath)
@@ -359,6 +420,7 @@ func (b *Bridge) DeleteSession(ctx context.Context, params DeleteSessionParams) 
 				}
 			}
 			if stopProbe.DefinitelyStopped && pidExited {
+				b.clearPendingStopPID(params.SessionName)
 				break
 			}
 			if !time.Now().Before(deadline) {

@@ -187,7 +187,7 @@ func TestDoctorZeroWriteAndStoppedServiceInvariant(t *testing.T) {
 		if k == "AIRLOCK_HOME" {
 			return "/" + strings.Repeat("x", 95)
 		}
-		return ""
+		return opts.Getenv(k)
 	}
 	out.Reset()
 	errBuf.Reset()

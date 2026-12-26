@@ -67,6 +67,11 @@ type RuntimeBackend interface {
 	CreatePane(ctx context.Context, params CreatePaneParams) (PaneSummary, error)
 }
 
+// SessionLocker is optionally implemented by RuntimeBackend to serialize session mutations.
+type SessionLocker interface {
+	LockSession(sessionName string) func()
+}
+
 // RuntimeRouter wraps the single herdr-core RuntimeBackend and validates canonical identifiers.
 type RuntimeRouter struct {
 	Core RuntimeBackend
@@ -162,6 +167,26 @@ func (r *RuntimeRouter) parsePaneTarget(paneID string) (RuntimeBackend, ParsedPa
 		return nil, ParsedPaneID{}, ErrPaneNotFound
 	}
 	return r.Core, parsed, nil
+}
+
+// LockPaneSession serializes pane mutations against session lifecycle operations when supported by the backend.
+func (r *RuntimeRouter) LockPaneSession(paneID string) func() {
+	if r == nil || r.Core == nil {
+		return func() {}
+	}
+	parsed, err := ParsePaneID(paneID)
+	if err != nil {
+		return func() {}
+	}
+	sessName, err := resolveTargetSessionAndAddr(parsed)
+	if err != nil {
+		return func() {}
+	}
+	locker, ok := r.Core.(SessionLocker)
+	if !ok {
+		return func() {}
+	}
+	return locker.LockSession(sessName)
 }
 
 // GetPane resolves canonical core:<session>:<addr> or legacy bare <addr> pane summaries.

@@ -123,16 +123,17 @@ func (m *memHerdrClient) DiscoverSessions(context.Context) ([]herdr.DiscoveredSe
 				seenDefault = true
 			}
 			out = append(out, herdr.DiscoveredSession{
-				SessionName: name,
-				SessionID:   herdr.FormatSessionID(herdr.RuntimeCore, name),
-				State:       "running",
-				IsDefault:   name == "default",
-				Deletable:   name != "default",
-				CoreID:      info.ID,
-				PID:         info.PID,
-				Version:     info.Version,
-				LivePanes:   len(m.terminals[name]),
-				TotalPanes:  len(m.terminals[name]),
+				SessionName:    name,
+				SessionID:      herdr.FormatSessionID(herdr.RuntimeCore, name),
+				State:          "running",
+				IsDefault:      name == "default",
+				Deletable:      name != "default",
+				CoreID:         info.ID,
+				PID:            info.PID,
+				Version:        info.Version,
+				LivePanes:      len(m.terminals[name]),
+				LivePanesKnown: true,
+				TotalPanes:     len(m.terminals[name]),
 			})
 		}
 		if !seenDefault {
@@ -147,16 +148,17 @@ func (m *memHerdrClient) DiscoverSessions(context.Context) ([]herdr.DiscoveredSe
 		return out, nil
 	}
 	return []herdr.DiscoveredSession{{
-		SessionName: "default",
-		SessionID:   "core:default",
-		State:       "running",
-		IsDefault:   true,
-		Deletable:   false,
-		CoreID:      m.core.ID,
-		PID:         m.core.PID,
-		Version:     m.core.Version,
-		LivePanes:   len(m.terminals["default"]),
-		TotalPanes:  len(m.terminals["default"]),
+		SessionName:    "default",
+		SessionID:      "core:default",
+		State:          "running",
+		IsDefault:      true,
+		Deletable:      false,
+		CoreID:         m.core.ID,
+		PID:            m.core.PID,
+		Version:        m.core.Version,
+		LivePanes:      len(m.terminals["default"]),
+		LivePanesKnown: true,
+		TotalPanes:     len(m.terminals["default"]),
 	}}, nil
 }
 

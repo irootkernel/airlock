@@ -242,7 +242,7 @@ func (a *SecurityTakeoverAdapter) HandleCreate(
 	if req.SessionID == nil || *req.SessionID == "" {
 		return nil, invalidReq("session_id is required")
 	}
-	_, _, sessErr := herdr.ParseSessionID(*req.SessionID)
+	_, canonicalSessionID, sessErr := herdr.NormalizeSessionID(*req.SessionID)
 	if sessErr != nil {
 		return nil, invalidReq("invalid session_id")
 	}
@@ -289,7 +289,7 @@ func (a *SecurityTakeoverAdapter) HandleCreate(
 
 	claims, err := a.Manager.VerifyCreate(security.VerifyCreateParams{
 		Token:                 *req.StepupToken,
-		ExpectedSessionID:     *req.SessionID,
+		ExpectedSessionID:     canonicalSessionID,
 		ExpectedWorkspaceID:   req.WorkspaceID,
 		ExpectedTargetPaneID:  req.TargetPaneID,
 		ExpectedMode:          normalizedMode,
@@ -305,7 +305,7 @@ func (a *SecurityTakeoverAdapter) HandleCreate(
 	}
 
 	createdPane, createErr := createFn(herdr.CreatePaneParams{
-		SessionID:    *req.SessionID,
+		SessionID:    canonicalSessionID,
 		WorkspaceID:  req.WorkspaceID,
 		TargetPaneID: req.TargetPaneID,
 		Mode:         normalizedMode,

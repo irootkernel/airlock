@@ -32,6 +32,7 @@ type recordingHerdrClient struct {
 	createdRuns int
 	startFn     func(sessionName string) error
 	stopFn      func(sessionName string) error
+	sendInputFn func(data []byte) error
 	startCalls  []string
 	stopCalls   []string
 }
@@ -62,7 +63,13 @@ func (r *recordingHerdrClient) StopSession(_ context.Context, sessionName string
 }
 
 func (r *recordingHerdrClient) SendInput(_ context.Context, _, _ string, data []byte) error {
+	r.mu.Lock()
+	fn := r.sendInputFn
 	r.sentInputs = append(r.sentInputs, append([]byte(nil), data...))
+	r.mu.Unlock()
+	if fn != nil {
+		return fn(data)
+	}
 	return nil
 }
 
@@ -503,7 +510,7 @@ var _ = Describe("UDS Step-Up HMAC takeover, workspaces.list, filtered panes.lis
 									"id":      req.ID,
 									"result": map[string]any{
 										"core":     map[string]any{"id": "core_" + name, "version": "0.1.23"},
-										"pid":      4001,
+										"pid":      os.Getpid(),
 										"version":  "0.1.23",
 										"live":     liveCount[name],
 										"finished": 0,
@@ -546,7 +553,7 @@ var _ = Describe("UDS Step-Up HMAC takeover, workspaces.list, filtered panes.lis
 		hcClient.startFn = func(name string) error {
 			startMockSock(name, 0)
 			hcClient.mu.Lock()
-			hcClient.sessions[name] = herdr.CoreInfo{ID: "core_" + name, PID: 4001, Version: "0.1.23"}
+			hcClient.sessions[name] = herdr.CoreInfo{ID: "core_" + name, PID: os.Getpid(), Version: "0.1.23"}
 			hcClient.mu.Unlock()
 			return nil
 		}
@@ -763,5 +770,170 @@ var _ = Describe("UDS Step-Up HMAC takeover, workspaces.list, filtered panes.lis
 		Expect(string(auditRaw)).NotTo(ContainSubstring(createTok))
 		Expect(string(auditRaw)).NotTo(ContainSubstring(parkTok))
 		Expect(string(auditRaw)).NotTo(ContainSubstring(purgeTok))
+	})
+
+	It("normalizes bare session_id on pane.create (F4) and serializes pane.input with session delete (F2)", func() {
+		t0 := time.Unix(1798000000, 0).UTC()
+		clock := security.NewManualClock(t0)
+		key := bytes.Repeat([]byte{0x6d}, security.StepupKeySize)
+
+		tmpBase, err := os.MkdirTemp("/tmp", "al-f24-*")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(tmpBase) })
+
+		xdgDir := filepath.Join(tmpBase, "xdg")
+		stateDir := filepath.Join(xdgDir, "herdr-core")
+		Expect(os.MkdirAll(filepath.Join(stateDir, "ops"), 0o700)).To(Succeed())
+
+		getenv := func(k string) string {
+			switch k {
+			case "AIRLOCK_HOME":
+				return filepath.Join(tmpBase, "home")
+			case "XDG_STATE_HOME":
+				return xdgDir
+			default:
+				return ""
+			}
+		}
+
+		hcClient := &recordingHerdrClient{
+			memHerdrClient: memHerdrClient{
+				running: true,
+				sessions: map[string]herdr.CoreInfo{
+					"ops": {ID: "core_ops", PID: os.Getpid(), Version: "0.1.23"},
+				},
+				terminals: map[string][]herdr.RawTerminal{
+					"ops": {
+						{Address: "t5", Name: "w1", State: "live", CreatedMs: 1798000000000, ProgramStartedMs: 1798000000100, Cwd: tmpBase},
+					},
+				},
+			},
+		}
+		bridge := herdr.NewBridge(hcClient, emptyGitResolver{}, func(p string) (string, error) { return p, nil }, clock.Now)
+		bridge.Getenv = getenv
+		router := herdr.NewRuntimeRouter(bridge)
+		paths, err := config.ResolvePaths(getenv)
+		Expect(err).NotTo(HaveOccurred())
+
+		builder := uds.NewDaemonRouterHandlerBuilder("0.1.0", getenv, nil, clock, router, nil)
+		handler, closer, err := builder(paths, "550e8400-e29b-41d4-a716-446655440000", key, config.DefaultConfig())
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { _ = closer.Close() }()
+
+		// F4: bare session_id "ops" with canonical "core:ops" signed token succeeds.
+		bareTok, err := security.SignCreateToken(key, security.CreateStepupClaims{
+			V:               1,
+			Operation:       security.OperationPaneCreate,
+			SessionID:       "core:ops",
+			WorkspaceID:     "",
+			TargetPaneID:    "",
+			Mode:            "background",
+			Cwd:             tmpBase,
+			Command:         []string{},
+			PrincipalRef:    "gul-session:7f3c0d1e9a2b4c5d",
+			ClientSessionID: "cs_0193df987c204a91",
+			Origin:          "local",
+			IssuedAt:        t0.Unix(),
+			ExpiresAt:       t0.Unix() + 300,
+			Nonce:           "nonce_bare_sess_create_0123456",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		recBare := httptest.NewRecorder()
+		handler.ServeHTTP(recBare, httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/panes",
+			strings.NewReader(fmt.Sprintf(`{"session_id":"ops","cwd":%q,"command":[],"stepup_token":%q}`, tmpBase, bareTok))))
+		Expect(recBare.Code).To(Equal(http.StatusOK), recBare.Body.String())
+		Expect(recBare.Body.String()).To(ContainSubstring(`"session_id":"core:ops"`))
+
+		// F2: concurrent DeleteSession waits until in-flight pane.input finishes SendInput.
+		panes, err := router.ListPanes(context.Background(), herdr.PaneFilter{SessionID: "core:ops"}, nil)
+		Expect(err).NotTo(HaveOccurred())
+		var targetGen uint64
+		for _, p := range panes {
+			if p.PaneID == "core:ops:t5" {
+				targetGen = p.PaneGeneration
+				break
+			}
+		}
+		Expect(targetGen).To(BeNumerically(">", 0))
+
+		takeTok, err := security.SignToken(key, security.StepupClaims{
+			V:               1,
+			PaneID:          "core:ops:t5",
+			PaneGeneration:  targetGen,
+			PrincipalRef:    "gul-session:7f3c0d1e9a2b4c5d",
+			ClientSessionID: "cs_0193df987c204a91",
+			Origin:          "local",
+			IssuedAt:        t0.Unix(),
+			ExpiresAt:       t0.Unix() + 300,
+			Nonce:           "nonce_f2_takeover_0123456789ab",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		recTake := httptest.NewRecorder()
+		handler.ServeHTTP(recTake, httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/panes/core:ops:t5/takeover",
+			strings.NewReader(fmt.Sprintf(`{"pane_generation":%d,"stepup_token":%q}`, targetGen, takeTok))))
+		Expect(recTake.Code).To(Equal(http.StatusOK), recTake.Body.String())
+		var takeResp struct {
+			Data struct {
+				LeaseID string `json:"lease_id"`
+			} `json:"data"`
+		}
+		Expect(json.Unmarshal(recTake.Body.Bytes(), &takeResp)).To(Succeed())
+
+		inStarted := make(chan struct{})
+		releaseIn := make(chan struct{})
+		stopEntered := make(chan struct{}, 1)
+		hcClient.mu.Lock()
+		hcClient.sendInputFn = func([]byte) error {
+			close(inStarted)
+			<-releaseIn
+			return nil
+		}
+		hcClient.stopFn = func(string) error {
+			select {
+			case stopEntered <- struct{}{}:
+			default:
+			}
+			return nil
+		}
+		hcClient.mu.Unlock()
+
+		delTok, err := security.SignSessionDeleteToken(key, security.SessionDeleteStepupClaims{
+			V:               1,
+			Operation:       security.OperationSessionDelete,
+			SessionID:       "core:ops",
+			Mode:            "park",
+			Force:           true,
+			PrincipalRef:    "gul-session:7f3c0d1e9a2b4c5d",
+			ClientSessionID: "cs_0193df987c204a91",
+			Origin:          "local",
+			IssuedAt:        t0.Unix(),
+			ExpiresAt:       t0.Unix() + 300,
+			Nonce:           "nonce_f2_delete_0123456789abcd",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		inDone := make(chan int, 1)
+		go func() {
+			recIn := httptest.NewRecorder()
+			handler.ServeHTTP(recIn, httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/panes/core:ops:t5/input",
+				strings.NewReader(fmt.Sprintf(`{"lease_id":%q,"pane_generation":%d,"stepup_token":%q,"data_b64":%q}`,
+					takeResp.Data.LeaseID, targetGen, takeTok, base64.StdEncoding.EncodeToString([]byte("x"))))))
+			inDone <- recIn.Code
+		}()
+		<-inStarted
+
+		delDone := make(chan int, 1)
+		go func() {
+			recDel := httptest.NewRecorder()
+			handler.ServeHTTP(recDel, httptest.NewRequest(http.MethodDelete, "http://localhost/api/v1/sessions/core:ops",
+				strings.NewReader(fmt.Sprintf(`{"mode":"park","force":true,"stepup_token":%q}`, delTok))))
+			delDone <- recDel.Code
+		}()
+
+		Consistently(stopEntered, 100*time.Millisecond, 10*time.Millisecond).ShouldNot(Receive())
+		close(releaseIn)
+		Eventually(inDone, 2*time.Second).Should(Receive(Equal(http.StatusOK)))
+		Eventually(delDone, 2*time.Second).Should(Receive(Equal(http.StatusOK)))
+		Expect(stopEntered).To(Receive())
 	})
 })
