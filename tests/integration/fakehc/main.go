@@ -1,10 +1,17 @@
-// Command fakehc is a deterministic, state-file-backed fake herdr-core (hc 0.1.23+) CLI for Airlock integration and E2E tests.
+// Command fakehc is a deterministic, per-session state-file + AF_UNIX JSON-RPC 2.0 fake herdr-core (hc 0.1.23+) CLI for Airlock tests.
 package main
 
 import (
+	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -51,6 +58,9 @@ type sentInput struct {
 	Data               string   `json:"data"`
 	Keys               []string `json:"keys,omitempty"`
 	HadAquariumContext bool     `json:"had_aquarium_context"`
+	HadHCSocket        bool     `json:"had_hc_socket"`
+	HadHCTerminal      bool     `json:"had_hc_terminal"`
+	HadHerdrEnv        bool     `json:"had_herdr_env"`
 }
 
 type runCall struct {
@@ -62,6 +72,18 @@ type runCall struct {
 	OutliveParent      bool     `json:"outlive_parent"`
 	NoParent           bool     `json:"no_parent"`
 	HadAquariumContext bool     `json:"had_aquarium_context"`
+	HadHCSocket        bool     `json:"had_hc_socket"`
+	HadHCTerminal      bool     `json:"had_hc_terminal"`
+	HadHerdrEnv        bool     `json:"had_herdr_env"`
+}
+
+type envCheck struct {
+	Args               []string `json:"args"`
+	HCSession          string   `json:"hc_session"`
+	HadAquariumContext bool     `json:"had_aquarium_context"`
+	HadHCSocket        bool     `json:"had_hc_socket"`
+	HadHCTerminal      bool     `json:"had_hc_terminal"`
+	HadHerdrEnv        bool     `json:"had_herdr_env"`
 }
 
 type fakeState struct {
@@ -72,7 +94,34 @@ type fakeState struct {
 	Panes      []paneEntry `json:"panes"`
 	SentInputs []sentInput `json:"sent_inputs,omitempty"`
 	Runs       []runCall   `json:"runs,omitempty"`
+	EnvChecks  []envCheck  `json:"env_checks,omitempty"`
 	Violations []string    `json:"violations,omitempty"`
+}
+
+type envFlags struct {
+	hadAquariumContext bool
+	hadHCSocket        bool
+	hadHCTerminal      bool
+	hadHerdrEnv        bool
+}
+
+func captureEnvFlags() envFlags {
+	var f envFlags
+	_, f.hadAquariumContext = os.LookupEnv("AQUARIUM_CONTEXT")
+	_, f.hadHCSocket = os.LookupEnv("HC_SOCKET")
+	for _, kv := range os.Environ() {
+		key := kv
+		if idx := strings.IndexByte(kv, '='); idx >= 0 {
+			key = kv[:idx]
+		}
+		if strings.HasPrefix(key, "HC_TERMINAL_") {
+			f.hadHCTerminal = true
+		}
+		if strings.HasPrefix(key, "HERDR_") {
+			f.hadHerdrEnv = true
+		}
+	}
+	return f
 }
 
 func main() {
@@ -87,10 +136,9 @@ func run(args []string) int {
 		}
 	}
 
-	statePath := os.Getenv("FAKE_HC_STATE_FILE")
-	if statePath == "" {
-		_, _ = fmt.Fprintln(os.Stderr, "fakehc: FAKE_HC_STATE_FILE is not set")
-		return 2
+	// Hidden AF_UNIX JSON-RPC 2.0 session server mode.
+	if len(args) == 4 && args[0] == "__serve_session__" {
+		return serveSession(args[1], args[2], args[3])
 	}
 
 	if len(args) == 0 {
@@ -98,11 +146,35 @@ func run(args []string) int {
 		return 2
 	}
 
-	// Detect forbidden invasive or non-existent lifecycle commands (hc 0.1.23+ has no 'resize' CLI subcommand).
+	sessionName := os.Getenv("HC_SESSION")
+	if sessionName == "" {
+		sessionName = "default"
+	}
+	stateBase, statePath, sockPath, err := resolvePaths(sessionName)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "fakehc: %v\n", err)
+		return 2
+	}
+
+	flags := captureEnvFlags()
+	// Record invocation env scrub status when state file already exists.
+	if _, statErr := os.Lstat(statePath); statErr == nil {
+		_ = mutateState(statePath, func(st *fakeState) error {
+			st.EnvChecks = append(st.EnvChecks, envCheck{
+				Args:               append([]string(nil), args...),
+				HCSession:          sessionName,
+				HadAquariumContext: flags.hadAquariumContext,
+				HadHCSocket:        flags.hadHCSocket,
+				HadHCTerminal:      flags.hadHCTerminal,
+				HadHerdrEnv:        flags.hadHerdrEnv,
+			})
+			return nil
+		})
+	}
+
 	joined := strings.Join(args, " ")
-	if strings.HasPrefix(joined, "server start") ||
-		strings.HasPrefix(joined, "server stop") ||
-		strings.HasPrefix(joined, "server restart") ||
+	// Detect forbidden invasive or non-existent lifecycle commands (hc 0.1.23+ has no 'resize' CLI subcommand).
+	if strings.HasPrefix(joined, "server restart") ||
 		args[0] == "kill" ||
 		args[0] == "rm" ||
 		args[0] == "resize" {
@@ -136,6 +208,14 @@ func run(args []string) int {
 			}
 			_ = json.NewEncoder(os.Stdout).Encode(out)
 			return 0
+		}
+
+		if len(args) >= 2 && args[1] == "start" {
+			return handleServerStart(sessionName, stateBase, statePath, sockPath, args, flags)
+		}
+
+		if len(args) >= 2 && args[1] == "stop" {
+			return handleServerStop(statePath, sockPath)
 		}
 
 	case "ls":
@@ -226,7 +306,6 @@ func run(args []string) int {
 		}
 		addr := pos[0]
 		data := pos[1]
-		_, hadCtx := os.LookupEnv("AQUARIUM_CONTEXT")
 		err := mutateState(statePath, func(st *fakeState) error {
 			if !st.Running {
 				return fmt.Errorf("hc not running")
@@ -250,7 +329,10 @@ func run(args []string) int {
 				Force:              force,
 				Address:            addr,
 				Data:               data,
-				HadAquariumContext: hadCtx,
+				HadAquariumContext: flags.hadAquariumContext,
+				HadHCSocket:        flags.hadHCSocket,
+				HadHCTerminal:      flags.hadHCTerminal,
+				HadHerdrEnv:        flags.hadHerdrEnv,
 			})
 			return nil
 		})
@@ -266,7 +348,6 @@ func run(args []string) int {
 		}
 		addr := args[1]
 		keys := append([]string(nil), args[2:]...)
-		_, hadCtx := os.LookupEnv("AQUARIUM_CONTEXT")
 		err := mutateState(statePath, func(st *fakeState) error {
 			if !st.Running {
 				return fmt.Errorf("hc not running")
@@ -287,7 +368,10 @@ func run(args []string) int {
 				Address:            addr,
 				Data:               strings.Join(keys, " "),
 				Keys:               keys,
-				HadAquariumContext: hadCtx,
+				HadAquariumContext: flags.hadAquariumContext,
+				HadHCSocket:        flags.hadHCSocket,
+				HadHCTerminal:      flags.hadHCTerminal,
+				HadHerdrEnv:        flags.hadHerdrEnv,
 			})
 			return nil
 		})
@@ -330,7 +414,6 @@ func run(args []string) int {
 				i = len(args)
 			}
 		}
-		_, hadCtx := os.LookupEnv("AQUARIUM_CONTEXT")
 		var created paneEntry
 		err := mutateState(statePath, func(st *fakeState) error {
 			if !st.Running {
@@ -364,7 +447,10 @@ func run(args []string) int {
 				Background:         bg,
 				OutliveParent:      outliveParent,
 				NoParent:           noParent,
-				HadAquariumContext: hadCtx,
+				HadAquariumContext: flags.hadAquariumContext,
+				HadHCSocket:        flags.hadHCSocket,
+				HadHCTerminal:      flags.hadHCTerminal,
+				HadHerdrEnv:        flags.hadHerdrEnv,
 			})
 			return nil
 		})
@@ -378,6 +464,262 @@ func run(args []string) int {
 
 	_, _ = fmt.Fprintf(os.Stderr, "fakehc: unsupported args %v\n", args)
 	return 2
+}
+
+func resolvePaths(sessionName string) (stateBase, statePath, sockPath string, err error) {
+	xdg := os.Getenv("XDG_STATE_HOME")
+	if xdg == "" || !filepath.IsAbs(xdg) {
+		return "", "", "", errors.New("XDG_STATE_HOME must be set to an absolute isolated directory")
+	}
+	stateBase = filepath.Join(xdg, "herdr-core")
+	sessDir := filepath.Join(stateBase, sessionName)
+	return stateBase, filepath.Join(sessDir, "fakehc-state.json"), filepath.Join(sessDir, sessionName+".sock"), nil
+}
+
+func handleServerStart(sessionName, stateBase, statePath, sockPath string, args []string, flags envFlags) int {
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "fakehc: mkdir state dir: %v\n", err)
+		return 1
+	}
+	if stateBase != "" {
+		_ = os.Chmod(stateBase, 0o700)
+	}
+	_ = os.Chmod(filepath.Dir(statePath), 0o700)
+
+	if _, err := os.Lstat(statePath); errors.Is(err, os.ErrNotExist) {
+		initState := fakeState{
+			Running: false,
+			CoreID:  "core_" + sessionName,
+			CorePID: 0,
+			Version: "0.1.23",
+			Panes:   []paneEntry{},
+			EnvChecks: []envCheck{
+				{
+					Args:               append([]string(nil), args...),
+					HCSession:          sessionName,
+					HadAquariumContext: flags.hadAquariumContext,
+					HadHCSocket:        flags.hadHCSocket,
+					HadHCTerminal:      flags.hadHCTerminal,
+					HadHerdrEnv:        flags.hadHerdrEnv,
+				},
+			},
+		}
+		raw, _ := json.Marshal(initState)
+		if wErr := os.WriteFile(statePath, append(raw, '\n'), 0o600); wErr != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "fakehc: init state: %v\n", wErr)
+			return 1
+		}
+	}
+
+	self, err := os.Executable()
+	if err != nil {
+		self = os.Args[0]
+	}
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "fakehc: open devnull: %v\n", err)
+		return 1
+	}
+	defer func() { _ = devNull.Close() }()
+
+	cmd := exec.Command(self, "__serve_session__", sessionName, sockPath, statePath)
+	cmd.Stdin = devNull
+	cmd.Stdout = devNull
+	cmd.Stderr = devNull
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "fakehc: spawn session server: %v\n", err)
+		return 1
+	}
+	childPID := cmd.Process.Pid
+	_ = cmd.Process.Release()
+
+	var coreID, ver string
+	if err := mutateState(statePath, func(st *fakeState) error {
+		st.Running = true
+		st.CorePID = childPID
+		if st.CoreID == "" {
+			st.CoreID = "core_" + sessionName
+		}
+		if st.Version == "" {
+			st.Version = "0.1.23"
+		}
+		coreID = st.CoreID
+		ver = st.Version
+		return nil
+	}); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "fakehc: update state: %v\n", err)
+		return 1
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		conn, dErr := net.DialTimeout("unix", sockPath, 100*time.Millisecond)
+		if dErr == nil {
+			_ = conn.Close()
+			ready = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !ready {
+		_, _ = fmt.Fprintf(os.Stderr, "fakehc: session socket %s did not become ready\n", sockPath)
+		return 1
+	}
+
+	out := map[string]any{
+		"running": true,
+		"core": map[string]any{
+			"id":      coreID,
+			"pid":     childPID,
+			"version": ver,
+		},
+	}
+	_ = json.NewEncoder(os.Stdout).Encode(out)
+	return 0
+}
+
+func handleServerStop(statePath, sockPath string) int {
+	st, err := readState(statePath)
+	if err != nil {
+		_, _ = fmt.Fprintln(os.Stdout, `{"running":false}`)
+		return 0
+	}
+	if st.CorePID > 0 && st.CorePID != os.Getpid() {
+		_ = syscall.Kill(st.CorePID, syscall.SIGTERM)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if kErr := syscall.Kill(st.CorePID, 0); errors.Is(kErr, syscall.ESRCH) {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	_ = os.Remove(sockPath)
+	_ = mutateState(statePath, func(cur *fakeState) error {
+		cur.Running = false
+		cur.CorePID = 0
+		return nil
+	})
+	_, _ = fmt.Fprintln(os.Stdout, `{"running":false}`)
+	return 0
+}
+
+func serveSession(sessionName, sockPath, statePath string) int {
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+		return 1
+	}
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return 1
+	}
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		return 1
+	}
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sigCh
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+	}()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return 0
+		}
+		go handleRPCConn(conn, sessionName, statePath)
+	}
+}
+
+func handleRPCConn(conn net.Conn, sessionName, statePath string) {
+	defer func() { _ = conn.Close() }()
+	reader := bufio.NewReader(conn)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req struct {
+			JSONRPC string          `json:"jsonrpc"`
+			ID      json.RawMessage `json:"id"`
+			Method  string          `json:"method"`
+		}
+		if json.Unmarshal(line, &req) != nil {
+			return
+		}
+		st, _ := readState(statePath)
+		coreID := st.CoreID
+		if coreID == "" {
+			coreID = "core_" + sessionName
+		}
+		ver := st.Version
+		if ver == "" {
+			ver = "0.1.23"
+		}
+		var resp map[string]any
+		switch req.Method {
+		case "hello":
+			resp = map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"generation": 1,
+					"version":    ver,
+				},
+			}
+		case "server.status":
+			live := 0
+			finished := 0
+			for _, p := range st.Panes {
+				if p.State == "finished" {
+					finished++
+				} else {
+					live++
+				}
+			}
+			resp = map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"core": map[string]any{
+						"id":      coreID,
+						"version": ver,
+					},
+					"pid":      os.Getpid(),
+					"version":  ver,
+					"live":     live,
+					"finished": finished,
+				},
+			}
+		default:
+			resp = map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"error": map[string]any{
+					"code":    -32601,
+					"message": "method not found",
+				},
+			}
+		}
+		raw, mErr := json.Marshal(resp)
+		if mErr != nil {
+			return
+		}
+		if _, wErr := io.WriteString(conn, string(raw)+"\n"); wErr != nil {
+			return
+		}
+	}
 }
 
 func readState(path string) (fakeState, error) {

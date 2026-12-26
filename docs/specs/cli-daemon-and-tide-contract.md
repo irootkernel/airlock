@@ -1,6 +1,6 @@
 # CLI, Daemon, and TIDE Contract
 
-*(Shipped `v0.1.0` baseline implemented under `EPIC-001`; dual-runtime `doctor` / `context` projection and 3-key `workspace_roots`-free `config.yaml` tracked under `EPIC-005`–`EPIC-007` in [`docs/roadmap/README.md`](../roadmap/README.md). See [`tide-and-aquarium-tobe.md`](tide-and-aquarium-tobe.md) for full `TIDE v1.0` schema definitions, `tide check` validator probes, and `tide-tree-sha256/v1` golden vectors.)*
+*(Shipped `v0.1.0` baseline including `EPIC-008` single-runtime `herdr-core` multi-session unification; see [`docs/roadmap/README.md`](../roadmap/README.md) and [`ADR-0003`](../architecture-decision-records/0003-single-runtime-herdr-core-multi-session-lifecycle.md). See [`tide-and-aquarium-tobe.md`](tide-and-aquarium-tobe.md) for full `TIDE v1.0` schema definitions, `tide check` validator probes, and `tide-tree-sha256/v1` golden vectors.)*
 
 `airlock` implements **`TIDE v1.0`** (`TIDE-CLI`, `TIDE-1A`, `TIDE-1B`, `clean`, `config`, and `0-MCP` discipline) alongside unified daemon lifecycle commands shared with `sorage`, `dolgorae`, `haepari`, and `haeryong`.
 
@@ -52,7 +52,7 @@ airlock doctor [--json | --contract --json]
     fix: <remediation>
   ```
 - **JSON (`--json` and `--contract --json`, `TIDE-1B`):** Emits `tide.doctor/v1` (`target: {"kind": "none", "root": null}`, `service_state: "running" | "stopped"`). Passing `-C` or `--target` is rejected with `INVALID_USAGE` (exit `2`).
-- **Read-only & stopped-service guarantee:** Never creates directories/files. When the daemon is stopped in a clean or non-existent `<AIRLOCK_HOME>`, `service_state` is `"stopped"`, `status` is `"ready"`, and exit code is `0`. `herdr.cli_probe` inspects both `herdr` (`AIRLOCK_HERDR_BIN`, `herdr-tui`) and `hc` (`AIRLOCK_HC_BIN`, `herdr-core`) non-invasively (`pass` whenever at least one runtime binary is available or when `service_state == "stopped"`, warning only if the daemon is actively `running` with neither `herdr` nor `hc` reachable on `PATH`).
+- **Read-only & stopped-service guarantee:** Never creates directories/files. When the daemon is stopped in a clean or non-existent `<AIRLOCK_HOME>`, `service_state` is `"stopped"`, `status` is `"ready"`, and exit code is `0`. `herdr.cli_probe` inspects `hc` (`AIRLOCK_HC_BIN`, `herdr-core`) non-invasively (`pass` when `hc` is available or when `service_state == "stopped"`, warning only if the daemon is actively `running` with `hc` unreachable on `PATH`).
 
 ### 3. `airlock daemon`
 
@@ -60,15 +60,15 @@ airlock doctor [--json | --contract --json]
 airlock daemon <run | start | stop | restart | status> [--json]
 ```
 
-- **`daemon run`:** Acquires `flock(LOCK_EX|LOCK_NB)` on `<AIRLOCK_HOME>/run/airlock.lock`, strips inherited `AQUARIUM_CONTEXT` from its process environment (`Gul D13`), ensures `<AIRLOCK_HOME>/instance_id` and `<AIRLOCK_HOME>/run/stepup.key` (`0600`, `32` bytes), unlinks any stale `airlock.sock` after lock acquisition, binds `<AIRLOCK_HOME>/run/airlock.sock` (`0600`), serves Gul `I1`/`I3` HTTP/1.1 + NDJSON streams across `herdr-tui` and `herdr-core` in the foreground, and drains cleanly on `SIGINT`/`SIGTERM` without touching any `herdr` / `hc` processes.
+- **`daemon run`:** Acquires `flock(LOCK_EX|LOCK_NB)` on `<AIRLOCK_HOME>/run/airlock.lock`, strips inherited `AQUARIUM_CONTEXT` from its process environment (`Gul D13`), ensures `<AIRLOCK_HOME>/instance_id` and `<AIRLOCK_HOME>/run/stepup.key` (`0600`, `32` bytes), unlinks any stale `airlock.sock` after lock acquisition, binds `<AIRLOCK_HOME>/run/airlock.sock` (`0600`), serves Gul `I1`/`I3` HTTP/1.1 + NDJSON streams across discovered `herdr-core` sessions in the foreground, and drains cleanly on `SIGINT`/`SIGTERM` without touching any `hc` processes.
 - **`daemon start`:** Idempotent background launch (`exit 0` if already healthy and responsive on `GET /aquarium/v1/describe`; otherwise spawns detached `airlock daemon run` writing daemon stderr logs to `<AIRLOCK_HOME>/logs/daemon.log` `0600` and polls UDS readiness up to `3s`).
-- **`daemon stop`:** Idempotent graceful stop (`exit 0` if already stopped; sends `SIGTERM` to lock-verified same-UID `airlock` PID, waits for lock release and socket unlink, never signaling `herdr` / `hc`).
+- **`daemon stop`:** Idempotent graceful stop (`exit 0` if already stopped; sends `SIGTERM` to lock-verified same-UID `airlock` PID, waits for lock release and socket unlink, never signaling `hc`).
 - **`daemon restart`:** Runs `daemon stop` followed by `daemon start`.
 - **`daemon status [--json]`:** Read-only probe (`airlock daemon: <running|stopped> (socket: <path>[, pid: <pid>])`, `exit 0` in both `running` and `stopped` states; `--json` emits `airlock.envelope/v1` with `data: {"service_state": "running"|"stopped", "socket_path": "...", "pid": <int|null>, "instance_id": "<uuid>|null"}`).
 
 ### 4. `airlock context`, `airlock config`, and `airlock clean`
 
-- **`airlock context [--json]`:** Queries the running UDS daemon (or non-invasively queries live `herdr-tui` and `herdr-core` sessions directly if the daemon is stopped, plus optional caller `AQUARIUM_CONTEXT` JSON `{"v":1,"refs":[...]}`) and returns all discovered `herdr` panes with canonical `<runtime>:<session>:...` `pane_id`, `runtime`, `session_id`, `workspace_id`, `OSC 7501` status, and `I5` `context_refs[]` (with zero `workspace_roots` pre-registration required).
+- **`airlock context [--json]`:** Queries the running UDS daemon (or performs non-starting `AF_UNIX` discovery across `herdr-core` sessions directly if the daemon is stopped, plus optional caller `AQUARIUM_CONTEXT` JSON `{"v":1,"refs":[...]}`) and returns running `herdr-core` panes with canonical `core:<session>:<addr>` `pane_id`, `runtime`, `session_id`, `workspace_id`, `display_name`, `agent_pane`, `OSC 7501` status, and `I5` `context_refs[]` (with zero `workspace_roots` pre-registration required).
 - **`airlock config <show | init | reset [--yes | --dry-run]> [--json]`:**
   - `show`: Read-only; prints effective 3-key config (`scrollback_lines`, `remote_terminal_enabled`, `audit_retention_days` from `<AIRLOCK_HOME>/config.yaml` merged over built-in defaults, naming the resolved config file path) without creating `<AIRLOCK_HOME>`.
   - `init`: Creates `<AIRLOCK_HOME>` (`0700`) and `<AIRLOCK_HOME>/config.yaml` (`0600`) with commented defaults; exits `2` if `config.yaml` already exists.

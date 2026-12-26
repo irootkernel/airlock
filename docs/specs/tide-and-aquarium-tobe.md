@@ -27,6 +27,7 @@ This document makes `airlock` 100% self-contained for isolated development insid
        "min_version": "0.1.0",
        "capabilities_provided": [
          "terminal-bridge/v1",
+         "herdr-core-sessions/v1",
          "osc-7501-relay/v1",
          "context-refs/v1"
        ],
@@ -34,10 +35,10 @@ This document makes `airlock` 100% self-contained for isolated development insid
      }
      ```
    - **Absence / Stopped Never Blocks:** When `airlock` is not installed or its daemon is stopped (`service_state: "stopped"`), `airlock doctor` exits `0` (`status: "ready"`), `$aquarium:status` reports the optional service cleanly without warnings or errors, and local `herdr` TUI workflows (`epic-squad`, `herdr-review`, `initiative-commander`) proceed with zero friction.
-2. **External Local UDS Architecture (`D53`), Independent Daemon Separation (`airlock` vs. `tether`), & Post-`INIT-08` Gul `E35+` Docking:**
+2. **External Local UDS Architecture (`D53`), Independent Daemon Separation (`airlock` vs. `tether`), & Post-`INIT-08` Gul `E36+` Docking:**
    - Per Gul's `D53` single-gateway rule, `Gul` is the **sole** browser/Tailnet web UI and external network listener for human Cockpit control on the Mac. `airlock` opens **zero TCP/HTTP/WebSocket ports** and ships **zero web UI**; it listens strictly on `<AIRLOCK_HOME>/run/airlock.sock` (`mode 0600`, `LOCAL_PEERCRED` same-UID peer check) speaking Gul `I1` (`/aquarium/v1/describe`), `I2` (`Aquarium-*` headers), `I3` (`/aquarium/v1/operations`), and `I5` (`aq:*` `context_refs`).
-   - **Independent daemon boundary (`airlock` vs. `tether`):** `airlock` (human Cockpit terminal bridge, `Aquarium-Actor: user` + `stepup.key` HMAC required on all mutations) and `tether` (external Cloud LLM OAuth/Tailscale Funnel Remote MCP gateway with its own `herdr-owned.json` agent pane ledger) run as completely independent daemons talking directly to host `herdr-tui` (`herdr`) and `herdr-core` (`hc`). `airlock` never opens an `actor: "agent"` mutation path or depends on `tether`, and `tether` never requires `airlock` to be running; when `airlock.sock` is active, `tether` may perform an optional read-only `GET /api/v1/panes/{pane_id}` advisory lock check using shared canonical `<runtime>:<session>:...` pane IDs to honor `takeover.locked == true`.
-   - `airlock` develops and qualifies independently against the Gul `Rev 1.7.0` UDS contract (`0` edits to the `gul` repository during `INIT-08`). Once Gul completes `INIT-08`, Gul `E35+` registers `airlock`, enabling Cockpit operators to browse `herdr-tui` (`rk-aquarium`, `rk-product`, ...) and `herdr-core` (`default`, ...) sessions/workspaces/panes, highlight `OSC 7501` `blocked` worker/reviewer panes, watch read-only terminal output (`pane.watch`), perform short-lived `stepup.key`-verified interactive takeover (`pane.takeover.acquire` + `pane.input` / `pane.resize`), and open new panes inside selected sessions/workspaces (`pane.create`).
+   - **Independent daemon boundary (`airlock` vs. `tether`):** `airlock` (human Cockpit terminal bridge, `Aquarium-Actor: user` + `stepup.key` HMAC required on all mutations) and `tether` (external Cloud LLM OAuth/Tailscale Funnel Remote MCP gateway with its own `herdr-owned.json` agent pane ledger) run as completely independent daemons talking directly to host `herdr-core` (`hc`). `airlock` never opens an `actor: "agent"` mutation path or depends on `tether`, and `tether` never requires `airlock` to be running; when `airlock.sock` is active, `tether` may perform an optional read-only `GET /api/v1/panes/{pane_id}` advisory lock check (zero `Aquarium-*` headers, URL-encoded `%3A` IDs supported) reading strict closed 4-field `airlock.envelope/v1` `data.pane.takeover.locked`.
+   - `airlock` develops and qualifies independently against the Gul `Rev 1.7.0` UDS contract (`0` edits to the `gul` repository during `INIT-08`). Once Gul completes `INIT-08`, Gul `E36+` registers `airlock` (`M-12A`), enabling Cockpit operators to browse `herdr-core` (`default`, named sessions `running` / `stopped`) sessions/workspaces/panes, create/park/purge non-`default` sessions, highlight `OSC 7501` `blocked` worker/reviewer panes, watch read-only terminal output (`pane.watch`), perform short-lived `stepup.key`-verified interactive takeover (`pane.takeover.acquire` + `pane.input`), and open new detached background panes (`pane.create`).
 3. **CLI-First `0`-MCP Discipline & Unified `~/.root-kernel/airlock` Home (`ADR-0018`):**
    - `airlock` exposes **zero MCP tools** (`surfaces.mcp: {"supported": false}`); agents inspect readiness or `I5` pane context via `$use-airlock` CLI subcommands (`airlock doctor`, `airlock daemon status`, `airlock context`).
    - All runtime state lives under `${AIRLOCK_HOME:-${ROOT_KERNEL_HOME:-~/.root-kernel}/airlock}` (`0700`), keeping `<AIRLOCK_HOME>/run/airlock.sock` around `51` bytes on `/Users/<user>/.root-kernel/airlock/run/airlock.sock` (safely below macOS's `103`-byte `sun_path` limit).
@@ -151,6 +152,7 @@ tide check <binary> [--cli] [--mcp] [--json] [--repo <path>] [--source-root <pat
     ],
     "capabilities": [
       "terminal-bridge/v1",
+      "herdr-core-sessions/v1",
       "osc-7501-relay/v1",
       "context-refs/v1"
     ],
@@ -196,7 +198,7 @@ tide check <binary> [--cli] [--mcp] [--json] [--repo <path>] [--source-root <pat
       {
         "id": "herdr.cli_probe",
         "status": "pass",
-        "summary": "herdr/hc runtime optional when stopped (or compatible when present)"
+        "summary": "herdr-core (hc) runtime optional when stopped (or compatible when present)"
       }
     ],
     "remediation": []

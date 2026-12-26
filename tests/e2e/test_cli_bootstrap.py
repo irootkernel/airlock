@@ -178,6 +178,7 @@ def test_version_contract_and_skill_digest_zero_access(
         assert surfaces["service"] == {"supported": True, "transport": "uds"}
         assert surfaces["clean"] == {"supported": True, "scopes": ["global"]}
         assert surfaces["config"] == {"supported": True}
+        assert "herdr-core-sessions/v1" in contract["capabilities"]
 
         expected_digest = _compute_tide_tree_sha256_v1(PAIRED_SKILL_DIR)
         assert contract["paired_skills"] == [
@@ -194,8 +195,11 @@ def test_version_contract_and_skill_digest_zero_access(
 def test_doctor_config_clean_and_daemon_lifecycle(
     airlock_binary: Path, short_airlock_home: Path
 ) -> None:
+    isolated_xdg = short_airlock_home.parent / "s"
+    isolated_xdg.mkdir(mode=0o700)
     env = os.environ.copy()
     env["AIRLOCK_HOME"] = str(short_airlock_home)
+    env["XDG_STATE_HOME"] = str(isolated_xdg)
     env["AQUARIUM_CONTEXT"] = '{"v":1,"refs":["aq:aquarium:epic:EPIC-001"]}'
 
     # 1. Stopped doctor makes zero writes and exits 0 with status=ready, service_state=stopped.
@@ -212,6 +216,9 @@ def test_doctor_config_clean_and_daemon_lifecycle(
     doc_payload = json.loads(doc_stopped.stdout)
     assert doc_payload["status"] == "ready"
     assert doc_payload["service_state"] == "stopped"
+    check_ids = [c["id"] for c in doc_payload["checks"]]
+    assert "herdr.cli_probe" in check_ids
+    assert not any(c["status"] == "fail" for c in doc_payload["checks"])
 
     # 2. config show (read-only + names config path), init, duplicate init refusal (exit 2), and reset (--dry-run / --yes).
     cfg_file = short_airlock_home / "config.yaml"

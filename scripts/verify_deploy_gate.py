@@ -118,6 +118,7 @@ def verify_tide_conformance(binary: Path, source_root: Path, scratch: Path) -> N
         assert p.returncode == 0 and p.stderr == "", p.stderr
         contract = json.loads(p.stdout)
         assert contract["schema"] == "tide.contract/v1"
+        assert "herdr-core-sessions/v1" in contract["capabilities"]
         expected_digest = compute_skill_digest(source_root / "skills" / "use-airlock")
         assert contract["paired_skills"][0]["tree_digest"] == expected_digest
 
@@ -183,8 +184,11 @@ def verify_tide_conformance(binary: Path, source_root: Path, scratch: Path) -> N
 
     # 5. Stopped doctor zero-write invariant, config, and global clean checks.
     home = scratch / "tide-home"
+    isolated_xdg = scratch / "sx"
+    isolated_xdg.mkdir(mode=0o700)
     env = os.environ.copy()
     env["AIRLOCK_HOME"] = str(home)
+    env["XDG_STATE_HOME"] = str(isolated_xdg)
     p_doc = subprocess.run(
         [str(binary), "doctor", "--contract", "--json"],
         cwd="/tmp",
@@ -279,18 +283,21 @@ def verify_uds_stress_and_fakehc(
 
     ws_dir = scratch / "ws"
     ws_dir.mkdir(mode=0o700)
-    state_file = scratch / "hc-state.json"
+    xdg_state = scratch / "s"
+    sess_dir = xdg_state / "herdr-core" / "default"
+    sess_dir.mkdir(parents=True, mode=0o700)
+    state_file = sess_dir / "fakehc-state.json"
     state_file.write_text(
         json.dumps(
             {
-                "running": True,
+                "running": False,
                 "core_id": "core_deploy",
-                "core_pid": os.getpid(),
-                "version": "0.1.22",
+                "core_pid": 0,
+                "version": "0.1.23",
                 "panes": [
                     {
                         "address": "t3",
-                        "name": "worker-deploy",
+                        "name": "c-worker-deploy",
                         "state": "live",
                         "created_ms": 1798000000000,
                         "cwd": str(ws_dir),
@@ -306,7 +313,7 @@ def verify_uds_stress_and_fakehc(
                         },
                         "labels": {
                             "subagent_pane": "1",
-                            "aq_context": "aq:aquarium:epic:EPIC-004",
+                            "aq_context": "aq:aquarium:epic:EPIC-008",
                         },
                         "scrollback": ["ready for approval"],
                     }
@@ -317,26 +324,55 @@ def verify_uds_stress_and_fakehc(
     )
     os.chmod(state_file, 0o600)
 
+    hc_env = os.environ.copy()
+    hc_env.pop("FAKE_HC_STATE_DIR", None)
+    hc_env.pop("FAKE_HC_STATE_FILE", None)
+    hc_env.update(XDG_STATE_HOME=str(xdg_state), HC_SESSION="default")
+
     home = scratch / "al"
     env = os.environ.copy()
+    env.pop("FAKE_HC_STATE_DIR", None)
+    env.pop("FAKE_HC_STATE_FILE", None)
     env.update(
         AIRLOCK_HOME=str(home),
+        XDG_STATE_HOME=str(xdg_state),
         AIRLOCK_HC_BIN=str(fakehc_bin),
-        FAKE_HC_STATE_FILE=str(state_file),
-        AQUARIUM_CONTEXT='{"v":1,"refs":["aq:aquarium:epic:EPIC-004"]}',
+        AQUARIUM_CONTEXT='{"v":1,"refs":["aq:aquarium:epic:EPIC-008"]}',
     )
 
-    started = subprocess.run(
-        [str(binary), "daemon", "start", "--json"],
-        cwd="/tmp",
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert started.returncode == 0, started.stderr
     sock_path = str(home / "run" / "airlock.sock")
     try:
+        hc_start = subprocess.run(
+            [str(fakehc_bin), "server", "start", "--json"],
+            cwd="/tmp",
+            env=hc_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert hc_start.returncode == 0, hc_start.stderr
+
+        started = subprocess.run(
+            [str(binary), "daemon", "start", "--json"],
+            cwd="/tmp",
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert started.returncode == 0, started.stderr
+        # Verify describe & operations manifest counts and single-runtime capability.
+        desc_code, desc_raw = uds_request(sock_path, "GET", "/aquarium/v1/describe")
+        assert desc_code == 200
+        desc_obj = json.loads(desc_raw.decode("utf-8"))
+        assert "herdr-core-sessions" in desc_obj["capabilities"]
+
+        ops_code, ops_raw = uds_request(sock_path, "GET", "/aquarium/v1/operations")
+        assert ops_code == 200
+        ops_obj = json.loads(ops_raw.decode("utf-8"))
+        assert len(ops_obj["operations"]) == 13
+        assert len(ops_obj["errors"]) == 16
+
         # Check airlock context --json against live daemon + fakehc.
         ctx_proc = subprocess.run(
             [str(binary), "context", "--json"],
@@ -438,6 +474,14 @@ def verify_uds_stress_and_fakehc(
             [str(binary), "daemon", "stop", "--json"],
             cwd="/tmp",
             env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        subprocess.run(
+            [str(fakehc_bin), "server", "stop", "--json"],
+            cwd="/tmp",
+            env=hc_env,
             capture_output=True,
             text=True,
             check=False,

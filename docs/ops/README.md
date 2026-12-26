@@ -9,8 +9,8 @@ Unlike stateless CLIs, `airlock` includes an optional Mac-local background UDS d
 - **State & runtime home:** `${AIRLOCK_HOME:-${ROOT_KERNEL_HOME:-~/.root-kernel}/airlock}` (`mode 0700`).
 - **Local UDS endpoint:** `<AIRLOCK_HOME>/run/airlock.sock` (`mode 0600`, ~`51` bytes <= macOS `103`-byte `sun_path` limit, `peer_check: "uid"`, zero TCP/external ports per Gul `D53`).
 - **Step-up HMAC shared secret:** `<AIRLOCK_HOME>/run/stepup.key` (`mode 0600`, `32`-byte local key shared solely with same-UID `Gul` on the local Mac).
-- **Local takeover audit log:** `<AIRLOCK_HOME>/logs/takeover-audit.jsonl` (`mode 0600`, recording takeover lease start/end/expiry metadata without raw keystroke contents).
-- **Upstream local dependency:** Host `herdr` / `herdr-core` (`hc`) multiplexer processes (never owned or terminated by `airlock`).
+- **Local takeover & session audit log:** `<AIRLOCK_HOME>/logs/takeover-audit.jsonl` (`mode 0600`, recording redacted takeover, pane, and session lifecycle metadata without raw keystroke contents; session audit write failures return `500 AUDIT_WRITE_FAILED`).
+- **Upstream local dependency:** Host multi-session `herdr-core` (`hc 0.1.23+`) processes under `${XDG_STATE_HOME:-~/.local/state}/herdr-core/<name>/` (never owned or terminated on daemon restart).
 
 ## Operations Runbooks and Policy
 

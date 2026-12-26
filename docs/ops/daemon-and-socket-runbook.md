@@ -3,7 +3,7 @@
 ## Target, Environment, and Symptoms
 
 - **Target:** `airlock` Mac-local UDS bridge daemon (`~/.root-kernel/airlock/run/airlock.sock`).
-- **Supported environment:** Apple Silicon macOS (`darwin/arm64`) single-user developer workstation running `herdr` / `herdr-core` (`hc`) and optional `Gul` Cockpit.
+- **Supported environment:** Apple Silicon macOS (`darwin/arm64`) single-user developer workstation running multi-session `herdr-core` (`hc 0.1.23+`) and optional `Gul` Cockpit.
 - **Owner:** Local workstation operator (`Master`).
 - **Covered symptoms:**
   1. `airlock doctor` reports `degraded` or `blocked` due to relaxed directory/socket permissions (`!= 0700` / `!= 0600`) or an oversized `AIRLOCK_HOME` socket path (`> 103` bytes).
@@ -13,7 +13,7 @@
 ## Prerequisites, Authority, and Expected Impact
 
 - **Required authority:** Separate user approval is required before starting, stopping, or restarting the host `airlock` daemon, rotating `stepup.key`, or removing stale runtime files (`ADR-0005`, `ADR-0008`). Automated tests and coding workflows must never execute host daemon mutations automatically.
-- **Expected impact:** Restarting `airlock` or rotating `stepup.key` drops active `Gul` read/takeover streams immediately while leaving 100% of underlying `herdr` / `hc` terminal panes and running agent processes untouched.
+- **Expected impact:** Restarting `airlock` or rotating `stepup.key` drops active `Gul` read/takeover streams immediately while leaving 100% of underlying `herdr-core` (`hc`) terminal panes and running agent processes untouched.
 
 ## Safe Read-Only Diagnosis
 
@@ -52,5 +52,5 @@ printf "%s" "$airlock_home/run/airlock.sock" | wc -c
 
 ## Success Verification, Rollback, and Escalation
 
-- **Success checks:** `airlock doctor` reports `ready (service: running)` (or `ready (service: stopped)` if intentionally left idle) with `[pass] uds.state_root_permissions` and `[pass] herdr.runtime_compatible`.
-- **Failure recovery & escalation:** If `herdr-core` (`hc`) itself is unreachable or below minimum version, leave `airlock` stopped (`Absence Never Blocks`) and escalate `hc` runtime updates to `Master` outside Airlock's installation scope.
+- **Success checks:** `airlock doctor` reports `ready (service: running)` (or `ready (service: stopped)` if intentionally left idle) with `[pass] uds.state_root_permissions` and `[pass] herdr.cli_probe`.
+- **Failure recovery & escalation:** If `herdr-core` (`hc`) itself is unreachable or below minimum version, leave `airlock` stopped (`Absence Never Blocks`) and escalate `hc` runtime updates to `Master` outside Airlock's installation scope. When `session.create` or `session.delete` reports `500 AUDIT_WRITE_FAILED`, verify `<AIRLOCK_HOME>/logs` (`0700`) and `<AIRLOCK_HOME>/logs/takeover-audit.jsonl` (`0600`, non-symlink) ownership and free disk space.

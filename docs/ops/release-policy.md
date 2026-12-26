@@ -27,7 +27,7 @@ This document is the normative release policy for `irootkernel/airlock`, designa
 2. Build `CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath` in an out-of-worktree directory and record `SHA256SUMS`.
 3. Re-run `AIRLOCK_TEST_INSTALLED_BINARY=<built-binary> make test-e2e` and `make test-deploy`.
 4. Commit `[REL] Release v<version>` via `$aquarium:task-commit` / `$aquarium:agent-commit` and, after separate publication approval, push annotated tag `v<version>` and publish release assets.
-5. Record binary SHA-256 and `tide-tree-sha256/v1` for Aquarium's `tool-catalog.json` (`terminal-bridge` soft slot) and post-`INIT-08` Gul `E35+` `tool_registry.go` docking.
+5. Record binary SHA-256 and `tide-tree-sha256/v1` for Aquarium's `tool-catalog.json` (`terminal-bridge` soft slot) and post-`INIT-08` Gul `E36+` (`M-12A`) `tool_registry.go` docking against `herdr-core-sessions/v1` (`13` UDS ops / `16` errors, closed 4-field `airlock.envelope/v1`).
 
 ## Rollback and Escalation
 
