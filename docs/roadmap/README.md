@@ -36,7 +36,7 @@ Epic status is independent of child task status. Completing every child task doe
 | EPIC-005 | Remove workspace_roots gate, reconcile hc 0.1.23+ runtime compatibility, and introduce canonical multi-runtime pane addressing | Completed |
 | EPIC-006 | Implement non-destructive herdr-tui (0.9.5+) multi-session, workspace, tab, and pane adapter | Completed |
 | EPIC-007 | Expose workspaces.list hierarchy discovery and stepup.key-verified user pane.create across herdr-tui and herdr-core | Completed |
-| EPIC-008 | Retire herdr-tui and unify on multi-session herdr-core (hc) lifecycle management | Planned |
+| EPIC-008 | Retire herdr-tui and unify on multi-session herdr-core (hc) lifecycle management | Completed |
 
 ## EPIC-000: Independent Tasks
 
@@ -172,7 +172,7 @@ Extend Airlock's strictly user-only (`Aquarium-Actor: user`) Gul `I1`/`I3` UDS s
 
 ## EPIC-008: Retire `herdr-tui` and Unify on Multi-Session `herdr-core` (`hc`) Lifecycle Management
 
-**Status:** `Planned`
+**Status:** `Completed`
 
 **Target Release:** `v0.1.0`
 
@@ -180,7 +180,7 @@ Extend Airlock's strictly user-only (`Aquarium-Actor: user`) Gul `I1`/`I3` UDS s
 
 Retire legacy `herdr-tui` (`internal/herdr/{tui_bridge,tui_client}.go`, `tests/integration/fakeherdr/`, and `tui:*` addressing) across Airlock and unify on single-runtime `herdr-core` (`hc 0.1.23+`) multi-session lifecycle management over Mac-local UDS (`~/.root-kernel/airlock/run/airlock.sock`): non-starting `AF_UNIX` JSON-RPC 2.0 (`hello` -> `server.status`) `sessions.list` discovery of `running` and `stopped` sessions (`is_default`, `deletable`), per-session `HC_SESSION=<session>` routing across all pane operations with `HC_SOCKET`/`HC_TERMINAL_*`/`AQUARIUM_CONTEXT`/`HERDR_*` scrubbed, `stepup.key`-authenticated `POST /api/v1/sessions` (`session.create`, `class: "action"`, `HC_SESSION=<name> hc server start --json`), `stepup.key`-authenticated `DELETE /api/v1/sessions/{session_id}` (`session.delete`, `class: "destructive"`, enforcing an unconditional `403 DEFAULT_SESSION_PROTECTED` guard on `default`, `409 SESSION_NOT_EMPTY` unless `force: true`, and `park` vs. `purge`), `[C] <role>-<id>` projection from `hc` `c-<role>-<id>` names and `subagent_pane=1` labels, and `herdr-core-sessions/v1` (`TIDE-1A`) + `herdr-core-sessions` (`/aquarium/v1/describe`) advertisement for Airlock's consolidated single `v0.1.0` Sync Window 1 release.
 
-**Detailed SOT:** [Single herdr-core runtime and multi-session lifecycle execution dossier](../todo/TODO-HERDR-CORE-MULTI-SESSION-UNIFICATION.md)
+**Canonical Outcomes:** [`docs/architecture-decision-records/0003-single-runtime-herdr-core-multi-session-lifecycle.md`](../architecture-decision-records/0003-single-runtime-herdr-core-multi-session-lifecycle.md), [`docs/specs/uds-operations-and-osc7501.md`](../specs/uds-operations-and-osc7501.md), [`docs/specs/stepup-and-takeover-security.md`](../specs/stepup-and-takeover-security.md), [`skills/use-airlock/SKILL.md`](../../skills/use-airlock/SKILL.md)
 
 | Task | Title | Summary | Status | Depends On |
 | --- | --- | --- | --- | --- |

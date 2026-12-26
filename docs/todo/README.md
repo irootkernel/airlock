@@ -4,9 +4,7 @@ This index owns **TO-BE** future epic-sized candidates that have not entered the
 
 ## Adopted Roadmap Work Dossiers
 
-| Dossier | Consumers | Scope Summary |
-| --- | --- | --- |
-| [TODO-HERDR-CORE-MULTI-SESSION-UNIFICATION.md](TODO-HERDR-CORE-MULTI-SESSION-UNIFICATION.md) | [`EPIC-008`](../roadmap/README.md#epic-008-retire-herdr-tui-and-unify-on-multi-session-herdr-core-hc-lifecycle-management) | Retire `herdr-tui` (`tui_bridge.go`, `tui_client.go`, `tui:*`, `fakeherdr`) and unify `airlock v0.1.0` on single-runtime `herdr-core` (`hc 0.1.23+`) multi-session lifecycle management: non-starting `AF_UNIX` JSON-RPC `sessions.list` (`running`/`stopped`, `is_default`, `deletable`), `stepup.key`-authenticated `session.create` & `session.delete` (`403 DEFAULT_SESSION_PROTECTED` hard guard on `default`, `409 SESSION_NOT_EMPTY`, `park`/`purge`), `[C]` Space/Tab metadata projection, and `herdr-core-sessions/v1` `tide check` conformance. |
+_None currently active._
 
 ## Unadopted TODO Candidates
 
