@@ -25,27 +25,42 @@ type stubHerdrClient struct {
 	terms []herdr.RawTerminal
 }
 
-func (s stubHerdrClient) ServerStatus(context.Context) (herdr.CoreInfo, error) {
+func (s stubHerdrClient) DiscoverSessions(context.Context) ([]herdr.DiscoveredSession, error) {
+	return []herdr.DiscoveredSession{{
+		SessionName: "default",
+		SessionID:   "core:default",
+		State:       "running",
+		IsDefault:   true,
+		Deletable:   false,
+		CoreID:      "core_test",
+		PID:         100,
+		Version:     "0.1.22",
+		LivePanes:   len(s.terms),
+		TotalPanes:  len(s.terms),
+	}}, nil
+}
+
+func (s stubHerdrClient) ServerStatus(context.Context, string) (herdr.CoreInfo, error) {
 	return herdr.CoreInfo{ID: "core_test", PID: 100, Version: "0.1.22"}, nil
 }
 
-func (s stubHerdrClient) ListTerminals(context.Context) ([]herdr.RawTerminal, error) {
+func (s stubHerdrClient) ListTerminals(context.Context, string) ([]herdr.RawTerminal, error) {
 	return s.terms, nil
 }
 
-func (s stubHerdrClient) GetTerminal(context.Context, string) (herdr.RawTerminal, error) {
+func (s stubHerdrClient) GetTerminal(context.Context, string, string) (herdr.RawTerminal, error) {
 	return herdr.RawTerminal{}, herdr.ErrPaneNotFound
 }
 
-func (s stubHerdrClient) ReadScrollback(context.Context, string, int) ([]string, error) {
+func (s stubHerdrClient) ReadScrollback(context.Context, string, string, int) ([]string, error) {
 	return nil, nil
 }
 
-func (s stubHerdrClient) SendInput(context.Context, string, []byte) error {
+func (s stubHerdrClient) SendInput(context.Context, string, string, []byte) error {
 	return nil
 }
 
-func (s stubHerdrClient) ResizeTerminal(context.Context, string, int, int) error {
+func (s stubHerdrClient) ResizeTerminal(context.Context, string, string, int, int) error {
 	return nil
 }
 

@@ -121,12 +121,17 @@ func TestDoctorZeroWriteAndStoppedServiceInvariant(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(tmpBase) })
 
 	absentHome := filepath.Join(tmpBase, "nonexistent")
+	isolatedState := filepath.Join(tmpBase, "xdg-state")
 	opts := cli.Options{
 		Getenv: func(k string) string {
-			if k == "AIRLOCK_HOME" {
+			switch k {
+			case "AIRLOCK_HOME":
 				return absentHome
+			case "XDG_STATE_HOME":
+				return isolatedState
+			default:
+				return ""
 			}
-			return ""
 		},
 		LookPath: func(string) (string, error) {
 			return "", errors.New("hc not installed")

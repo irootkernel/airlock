@@ -79,7 +79,7 @@ func NewServer(opts ServerOptions) *Server {
 	router := opts.Router
 	if router == nil {
 		if opts.Bridge != nil {
-			router = herdr.NewRuntimeRouter(nil, opts.Bridge)
+			router = herdr.NewRuntimeRouter(opts.Bridge)
 		} else {
 			router = herdr.NewDefaultRuntimeRouter(nil, nil, nowFn)
 		}
@@ -207,13 +207,7 @@ func (s *Server) handleSessionsList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rtFilter := r.URL.Query().Get("runtime")
-	if !herdr.IsValidRuntimeFilter(rtFilter) {
-		writeEnvelopeAPIError(w, invalidReq("invalid runtime query parameter"), hdr.RequestID)
-		return
-	}
-
-	sessions, err := s.router.ListSessions(r.Context(), rtFilter)
+	sessions, err := s.router.ListSessions(r.Context())
 	if err != nil {
 		writeHerdrError(w, err, hdr.RequestID)
 		return
@@ -233,22 +227,17 @@ func (s *Server) handleWorkspacesList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	q := r.URL.Query()
-	filterRuntime := q.Get("runtime")
-	if !herdr.IsValidRuntimeFilter(filterRuntime) {
-		writeEnvelopeAPIError(w, invalidReq("invalid runtime query parameter"), hdr.RequestID)
-		return
-	}
-	filterSession := q.Get("session_id")
+	filterSession := r.URL.Query().Get("session_id")
 	if filterSession != "" {
-		if _, _, err := herdr.ParseSessionID(filterSession); err != nil {
+		_, canonID, err := herdr.NormalizeSessionID(filterSession)
+		if err != nil {
 			writeEnvelopeAPIError(w, invalidReq("invalid session_id query parameter"), hdr.RequestID)
 			return
 		}
+		filterSession = canonID
 	}
 
 	workspaces, err := s.router.ListWorkspaces(r.Context(), herdr.WorkspaceFilter{
-		Runtime:   filterRuntime,
 		SessionID: filterSession,
 	})
 	if err != nil {
@@ -271,17 +260,14 @@ func (s *Server) handlePanesList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	q := r.URL.Query()
-	filterRuntime := q.Get("runtime")
-	if !herdr.IsValidRuntimeFilter(filterRuntime) {
-		writeEnvelopeAPIError(w, invalidReq("invalid runtime query parameter"), hdr.RequestID)
-		return
-	}
 	filterSession := q.Get("session_id")
 	if filterSession != "" {
-		if _, _, err := herdr.ParseSessionID(filterSession); err != nil {
+		_, canonID, err := herdr.NormalizeSessionID(filterSession)
+		if err != nil {
 			writeEnvelopeAPIError(w, invalidReq("invalid session_id query parameter"), hdr.RequestID)
 			return
 		}
+		filterSession = canonID
 	}
 	filterWorkspace := q.Get("workspace_id")
 	if filterWorkspace != "" {
@@ -302,7 +288,6 @@ func (s *Server) handlePanesList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	panes, err := s.router.ListPanes(r.Context(), herdr.PaneFilter{
-		Runtime:     filterRuntime,
 		SessionID:   filterSession,
 		WorkspaceID: filterWorkspace,
 		ContextRef:  filterRef,

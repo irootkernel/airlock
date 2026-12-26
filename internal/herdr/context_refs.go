@@ -143,9 +143,12 @@ func (r *CachedExecGitRefResolver) ResolveGitWorkspace(ctx context.Context, cwd 
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil {
-		r.mu.Lock()
-		r.cache[canonCwd] = GitWorkspaceInfo{}
-		r.mu.Unlock()
+		// Never poison the cache on canceled or timed-out requests.
+		if ctx.Err() == nil && runCtx.Err() == nil {
+			r.mu.Lock()
+			r.cache[canonCwd] = GitWorkspaceInfo{}
+			r.mu.Unlock()
+		}
 		return GitWorkspaceInfo{}
 	}
 

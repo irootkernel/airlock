@@ -240,7 +240,7 @@ func (a *SecurityTakeoverAdapter) HandleCreate(
 	if req.SessionID == nil || *req.SessionID == "" {
 		return nil, invalidReq("session_id is required")
 	}
-	rt, _, sessErr := herdr.ParseSessionID(*req.SessionID)
+	_, _, sessErr := herdr.ParseSessionID(*req.SessionID)
 	if sessErr != nil {
 		return nil, invalidReq("invalid session_id")
 	}
@@ -268,11 +268,7 @@ func (a *SecurityTakeoverAdapter) HandleCreate(
 
 	normalizedMode := req.Mode
 	if normalizedMode == "" {
-		if rt == herdr.RuntimeTUI {
-			normalizedMode = "split-right"
-		} else {
-			normalizedMode = "background"
-		}
+		normalizedMode = "background"
 	}
 	switch normalizedMode {
 	case "split-right", "split-down", "new-tab", "new-workspace", "background":
@@ -452,7 +448,7 @@ func NewDaemonRouterHandlerBuilder(
 		rt := router
 		if rt == nil {
 			if bridge != nil {
-				rt = herdr.NewRuntimeRouter(nil, bridge)
+				rt = herdr.NewRuntimeRouter(bridge)
 			} else {
 				rt = herdr.NewDefaultRuntimeRouter(getenv, environ, clock.Now)
 			}

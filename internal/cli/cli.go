@@ -440,50 +440,47 @@ func buildDoctorReport(opts Options) tide.DoctorReport {
 		}
 	}
 
-	herdrName := opts.Getenv("AIRLOCK_HERDR_BIN")
-	if herdrName == "" {
-		herdrName = "herdr"
-	}
 	hcName := opts.Getenv("AIRLOCK_HC_BIN")
 	if hcName == "" {
 		hcName = "hc"
 	}
-	resolvedHerdr, errHerdr := opts.LookPath(herdrName)
-	hasHerdr := errHerdr == nil && resolvedHerdr != ""
 	resolvedHC, errHC := opts.LookPath(hcName)
 	hasHC := errHC == nil && resolvedHC != ""
 
+	discCtx, discCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	discovered, discErr := herdr.DiscoverSessions(discCtx, opts.Getenv)
+	discCancel()
+
+	discSummary := "sessions unavailable"
+	if discErr == nil {
+		runningCount := 0
+		for _, s := range discovered {
+			if s.State == "running" {
+				runningCount++
+			}
+		}
+		discSummary = fmt.Sprintf("sessions: %d running / %d discovered", runningCount, len(discovered))
+	}
+
 	switch {
-	case hasHerdr && hasHC:
-		checks = append(checks, tide.DoctorCheck{
-			ID:      "herdr.cli_probe",
-			Status:  "pass",
-			Summary: "herdr and hc CLIs located (non-starting dual-runtime probe)",
-		})
-	case hasHerdr:
-		checks = append(checks, tide.DoctorCheck{
-			ID:      "herdr.cli_probe",
-			Status:  "pass",
-			Summary: "herdr CLI located (non-starting probe; hc optional)",
-		})
 	case hasHC:
 		checks = append(checks, tide.DoctorCheck{
 			ID:      "herdr.cli_probe",
 			Status:  "pass",
-			Summary: "hc CLI located (non-starting probe; herdr optional)",
+			Summary: fmt.Sprintf("hc CLI located (non-starting probe; %s)", discSummary),
 		})
 	case serviceState == "running":
 		checks = append(checks, tide.DoctorCheck{
 			ID:      "herdr.cli_probe",
 			Status:  "warn",
-			Summary: "daemon is running while neither herdr nor hc CLI is on PATH (pane endpoints will return 503 HERDR_UNAVAILABLE)",
+			Summary: fmt.Sprintf("daemon is running while hc CLI is not on PATH (pane endpoints may return 503 HERDR_UNAVAILABLE; %s)", discSummary),
 		})
-		remediation = append(remediation, "Install 'herdr' or 'hc' on PATH (or set AIRLOCK_HERDR_BIN / AIRLOCK_HC_BIN) before restarting airlock.")
+		remediation = append(remediation, "Install 'hc' on PATH (or set AIRLOCK_HC_BIN) before restarting airlock.")
 	default:
 		checks = append(checks, tide.DoctorCheck{
 			ID:      "herdr.cli_probe",
 			Status:  "pass",
-			Summary: "herdr/hc runtime optional when stopped (or compatible when present)",
+			Summary: fmt.Sprintf("hc runtime optional when stopped (%s)", discSummary),
 		})
 	}
 

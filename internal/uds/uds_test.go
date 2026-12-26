@@ -67,41 +67,129 @@ func (r *syncStreamRecorder) BodyString() string {
 }
 
 type memHerdrClient struct {
-	mu        sync.Mutex
-	running   bool
-	core      herdr.CoreInfo
-	terminals []herdr.RawTerminal
-	lines     map[string][]string
-	readCalls atomic.Int64
+	mu          sync.Mutex
+	running     bool
+	core        herdr.CoreInfo
+	sessions    map[string]herdr.CoreInfo
+	terminals   map[string][]herdr.RawTerminal
+	lines       map[string][]string
+	readCalls   atomic.Int64
+	statusCalls atomic.Int64
 }
 
-func (m *memHerdrClient) ServerStatus(context.Context) (herdr.CoreInfo, error) {
+func (m *memHerdrClient) ensureMaps() {
+	if m.sessions == nil {
+		m.sessions = make(map[string]herdr.CoreInfo)
+	}
+	if m.terminals == nil {
+		m.terminals = make(map[string][]herdr.RawTerminal)
+	}
+	if m.lines == nil {
+		m.lines = make(map[string][]string)
+	}
+}
+
+func (m *memHerdrClient) sessionCoreLocked(sessionName string) (herdr.CoreInfo, bool) {
+	if !m.running {
+		return herdr.CoreInfo{}, false
+	}
+	if len(m.sessions) > 0 {
+		info, ok := m.sessions[sessionName]
+		return info, ok
+	}
+	if sessionName == "default" {
+		return m.core, true
+	}
+	return herdr.CoreInfo{}, false
+}
+
+func (m *memHerdrClient) DiscoverSessions(context.Context) ([]herdr.DiscoveredSession, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.running {
+		return []herdr.DiscoveredSession{{
+			SessionName: "default",
+			SessionID:   "core:default",
+			State:       "stopped",
+			IsDefault:   true,
+			Deletable:   false,
+		}}, nil
+	}
+	if len(m.sessions) > 0 {
+		out := make([]herdr.DiscoveredSession, 0, len(m.sessions)+1)
+		seenDefault := false
+		for name, info := range m.sessions {
+			if name == "default" {
+				seenDefault = true
+			}
+			out = append(out, herdr.DiscoveredSession{
+				SessionName: name,
+				SessionID:   herdr.FormatSessionID(herdr.RuntimeCore, name),
+				State:       "running",
+				IsDefault:   name == "default",
+				Deletable:   name != "default",
+				CoreID:      info.ID,
+				PID:         info.PID,
+				Version:     info.Version,
+				LivePanes:   len(m.terminals[name]),
+				TotalPanes:  len(m.terminals[name]),
+			})
+		}
+		if !seenDefault {
+			out = append([]herdr.DiscoveredSession{{
+				SessionName: "default",
+				SessionID:   "core:default",
+				State:       "stopped",
+				IsDefault:   true,
+				Deletable:   false,
+			}}, out...)
+		}
+		return out, nil
+	}
+	return []herdr.DiscoveredSession{{
+		SessionName: "default",
+		SessionID:   "core:default",
+		State:       "running",
+		IsDefault:   true,
+		Deletable:   false,
+		CoreID:      m.core.ID,
+		PID:         m.core.PID,
+		Version:     m.core.Version,
+		LivePanes:   len(m.terminals["default"]),
+		TotalPanes:  len(m.terminals["default"]),
+	}}, nil
+}
+
+func (m *memHerdrClient) ServerStatus(_ context.Context, sessionName string) (herdr.CoreInfo, error) {
+	m.statusCalls.Add(1)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	info, ok := m.sessionCoreLocked(sessionName)
+	if !ok {
 		return herdr.CoreInfo{}, herdr.ErrUnavailable
 	}
-	return m.core, nil
+	return info, nil
 }
 
-func (m *memHerdrClient) ListTerminals(context.Context) ([]herdr.RawTerminal, error) {
+func (m *memHerdrClient) ListTerminals(_ context.Context, sessionName string) ([]herdr.RawTerminal, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.running {
+	if _, ok := m.sessionCoreLocked(sessionName); !ok {
 		return nil, herdr.ErrUnavailable
 	}
-	out := make([]herdr.RawTerminal, len(m.terminals))
-	copy(out, m.terminals)
+	src := m.terminals[sessionName]
+	out := make([]herdr.RawTerminal, len(src))
+	copy(out, src)
 	return out, nil
 }
 
-func (m *memHerdrClient) GetTerminal(_ context.Context, addr string) (herdr.RawTerminal, error) {
+func (m *memHerdrClient) GetTerminal(_ context.Context, sessionName, addr string) (herdr.RawTerminal, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.running {
+	if _, ok := m.sessionCoreLocked(sessionName); !ok {
 		return herdr.RawTerminal{}, herdr.ErrUnavailable
 	}
-	for _, t := range m.terminals {
+	for _, t := range m.terminals[sessionName] {
 		if t.Address == addr {
 			return t, nil
 		}
@@ -109,7 +197,7 @@ func (m *memHerdrClient) GetTerminal(_ context.Context, addr string) (herdr.RawT
 	return herdr.RawTerminal{}, herdr.ErrPaneNotFound
 }
 
-func (m *memHerdrClient) ReadScrollback(_ context.Context, addr string, maxLines int) ([]string, error) {
+func (m *memHerdrClient) ReadScrollback(_ context.Context, _, addr string, maxLines int) ([]string, error) {
 	m.readCalls.Add(1)
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -127,11 +215,12 @@ func (m *memHerdrClient) ReadScrollback(_ context.Context, addr string, maxLines
 func (m *memHerdrClient) AppendLine(addr, line string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.ensureMaps()
 	m.lines[addr] = append(m.lines[addr], line)
 }
 
-func (m *memHerdrClient) SendInput(context.Context, string, []byte) error        { return nil }
-func (m *memHerdrClient) ResizeTerminal(context.Context, string, int, int) error { return nil }
+func (m *memHerdrClient) SendInput(context.Context, string, string, []byte) error        { return nil }
+func (m *memHerdrClient) ResizeTerminal(context.Context, string, string, int, int) error { return nil }
 
 type emptyGitResolver struct{}
 
@@ -219,15 +308,17 @@ var _ = Describe("Gul Rev 1.7.0 I1/I2/I3 UDS protocol handlers (in-memory)", fun
 		hcClient := &memHerdrClient{
 			running: true,
 			core:    herdr.CoreInfo{ID: "core_default", PID: 987, Version: "0.1.23"},
-			terminals: []herdr.RawTerminal{
-				{
-					Address:          "t3",
-					Name:             "worker-1",
-					State:            "live",
-					CreatedMs:        1798000000000,
-					ProgramStartedMs: 1798000000500,
-					Cwd:              "/Users/example/src/project",
-					Status:           &herdr.RawStatus{State: "blocked", Kind: "permission", App: "claude"},
+			terminals: map[string][]herdr.RawTerminal{
+				"default": {
+					{
+						Address:          "t3",
+						Name:             "worker-1",
+						State:            "live",
+						CreatedMs:        1798000000000,
+						ProgramStartedMs: 1798000000500,
+						Cwd:              "/Users/example/src/project",
+						Status:           &herdr.RawStatus{State: "blocked", Kind: "permission", App: "claude"},
+					},
 				},
 			},
 			lines: map[string][]string{
@@ -331,14 +422,16 @@ var _ = Describe("Gul Rev 1.7.0 I1/I2/I3 UDS protocol handlers (in-memory)", fun
 		hcClient := &memHerdrClient{
 			running: true,
 			core:    herdr.CoreInfo{ID: "core_default", PID: 987, Version: "0.1.23"},
-			terminals: []herdr.RawTerminal{
-				{
-					Address:          "t3",
-					Name:             "worker-1",
-					State:            "live",
-					CreatedMs:        1798000000000,
-					ProgramStartedMs: 1798000000500,
-					Cwd:              "/Users/example/src/project",
+			terminals: map[string][]herdr.RawTerminal{
+				"default": {
+					{
+						Address:          "t3",
+						Name:             "worker-1",
+						State:            "live",
+						CreatedMs:        1798000000000,
+						ProgramStartedMs: 1798000000500,
+						Cwd:              "/Users/example/src/project",
+					},
 				},
 			},
 			lines: map[string][]string{

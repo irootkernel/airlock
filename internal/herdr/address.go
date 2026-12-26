@@ -10,11 +10,9 @@ import (
 )
 
 const (
-	// RuntimeTUI identifies the herdr-tui (herdr 0.9.5+) runtime.
-	RuntimeTUI = "herdr-tui"
 	// RuntimeCore identifies the herdr-core (hc 0.1.23+) runtime.
 	RuntimeCore = "herdr-core"
-	// MaxIdentifierBytes is the hard 128-character ceiling for canonical session, workspace, tab, and pane IDs.
+	// MaxIdentifierBytes is the hard 128-character ceiling for canonical session, workspace, and pane IDs.
 	MaxIdentifierBytes = 128
 )
 
@@ -24,9 +22,11 @@ var (
 	// ErrInvalidWorkspaceID indicates a syntactically invalid canonical workspace_id.
 	ErrInvalidWorkspaceID = errors.New("invalid workspace_id")
 
+	// SessionNameRe matches valid dot-free herdr-core session names (max 28 chars, lowercase alphanumeric start).
+	SessionNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,27}$`)
+
 	canonicalIDRe   = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 	simpleSegmentRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-	localSubIDRe    = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,96}$`)
 )
 
 // ParsedPaneID holds the decomposed runtime, session name, and runtime-local pane address.
@@ -37,49 +37,29 @@ type ParsedPaneID struct {
 	LegacyBare  bool
 }
 
-// IsValidRuntimeFilter reports whether rt is empty or one of the two closed runtime identifiers.
-func IsValidRuntimeFilter(rt string) bool {
-	return rt == "" || rt == RuntimeTUI || rt == RuntimeCore
+// IsValidSessionName reports whether name is a valid dot-free herdr-core session name.
+func IsValidSessionName(name string) bool {
+	return SessionNameRe.MatchString(name)
 }
 
-func runtimePrefix(runtime string) (string, bool) {
-	switch runtime {
-	case RuntimeTUI:
-		return "tui", true
-	case RuntimeCore:
-		return "core", true
-	default:
-		return "", false
+// NormalizeSessionID accepts canonical "core:<name>" or bare "<name>", validating <name> with IsValidSessionName.
+func NormalizeSessionID(raw string) (sessionName, canonicalID string, err error) {
+	if len(raw) == 0 || len(raw) > MaxIdentifierBytes {
+		return "", "", fmt.Errorf("%w: %q", ErrInvalidSessionID, raw)
 	}
-}
-
-func prefixToRuntime(prefix string) (string, bool) {
-	switch prefix {
-	case "tui":
-		return RuntimeTUI, true
-	case "core":
-		return RuntimeCore, true
-	default:
-		return "", false
+	name := raw
+	if strings.HasPrefix(raw, "core:") {
+		name = strings.TrimPrefix(raw, "core:")
 	}
+	if !IsValidSessionName(name) {
+		return "", "", fmt.Errorf("%w: %q", ErrInvalidSessionID, raw)
+	}
+	return name, "core:" + name, nil
 }
 
 // IsValidSimpleSegment reports whether seg is a safe non-empty identifier segment without ':' or '/' and not starting with '-'.
 func IsValidSimpleSegment(seg string) bool {
 	return seg != "" && !strings.HasPrefix(seg, "-") && simpleSegmentRe.MatchString(seg)
-}
-
-// IsValidLocalSubID reports whether id is a safe local herdr workspace/tab/pane identifier (such as w1, w1:t1, w1:p1, t3).
-func IsValidLocalSubID(id string) bool {
-	if id == "" || strings.HasPrefix(id, "-") || !localSubIDRe.MatchString(id) {
-		return false
-	}
-	for _, part := range strings.Split(id, ":") {
-		if part == "" || strings.HasPrefix(part, "-") {
-			return false
-		}
-	}
-	return true
 }
 
 // ValidateLocalAddress checks a bare herdr-core terminal address (never starting with '-' or containing ':').
@@ -90,75 +70,59 @@ func ValidateLocalAddress(addr string) error {
 	return nil
 }
 
-// FormatSessionID formats a canonical session identifier (tui:<session_name> or core:<session_name>).
+// FormatSessionID formats a canonical session identifier (core:<session_name>).
 func FormatSessionID(runtime, sessionName string) string {
-	pfx, ok := runtimePrefix(runtime)
-	if !ok {
+	if runtime != RuntimeCore || !IsValidSessionName(sessionName) {
 		return ""
 	}
-	return pfx + ":" + sessionName
+	return "core:" + sessionName
 }
 
-// ParseSessionID parses a canonical session_id (tui:<session_name> or core:<session_name>).
+// ParseSessionID parses a canonical session_id (core:<session_name>).
 func ParseSessionID(sessionID string) (string, string, error) {
 	if len(sessionID) == 0 || len(sessionID) > MaxIdentifierBytes || strings.HasPrefix(sessionID, "-") || !canonicalIDRe.MatchString(sessionID) {
 		return "", "", fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionID)
 	}
 	pfx, rest, ok := strings.Cut(sessionID, ":")
-	if !ok {
+	if !ok || pfx != "core" || !IsValidSessionName(rest) {
 		return "", "", fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionID)
 	}
-	rt, ok := prefixToRuntime(pfx)
-	if !ok || !IsValidSimpleSegment(rest) {
-		return "", "", fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionID)
-	}
-	return rt, rest, nil
+	return RuntimeCore, rest, nil
 }
 
-// FormatWorkspaceID formats a canonical workspace identifier (tui:<session>:<ws_id> or core:<session>:ws_<12hex>).
+// FormatWorkspaceID formats a canonical workspace identifier (core:<session>:<local_ws_id>).
 func FormatWorkspaceID(runtime, sessionName, localWorkspaceID string) string {
-	pfx, ok := runtimePrefix(runtime)
-	if !ok {
+	if runtime != RuntimeCore || !IsValidSessionName(sessionName) {
 		return ""
 	}
-	return pfx + ":" + sessionName + ":" + localWorkspaceID
+	return "core:" + sessionName + ":" + localWorkspaceID
 }
 
-// ParseWorkspaceID parses a canonical workspace_id into (runtime, sessionName, localWorkspaceID).
+// ParseWorkspaceID parses a canonical workspace_id (core:<session>:<localWS>) into (runtime, sessionName, localWorkspaceID).
 func ParseWorkspaceID(workspaceID string) (string, string, string, error) {
 	if len(workspaceID) == 0 || len(workspaceID) > MaxIdentifierBytes || strings.HasPrefix(workspaceID, "-") || !canonicalIDRe.MatchString(workspaceID) {
 		return "", "", "", fmt.Errorf("%w: %q", ErrInvalidWorkspaceID, workspaceID)
 	}
 	pfx, afterPfx, ok := strings.Cut(workspaceID, ":")
-	if !ok {
-		return "", "", "", fmt.Errorf("%w: %q", ErrInvalidWorkspaceID, workspaceID)
-	}
-	rt, ok := prefixToRuntime(pfx)
-	if !ok {
+	if !ok || pfx != "core" {
 		return "", "", "", fmt.Errorf("%w: %q", ErrInvalidWorkspaceID, workspaceID)
 	}
 	sessionName, localWS, ok := strings.Cut(afterPfx, ":")
-	if !ok || !IsValidSimpleSegment(sessionName) || !IsValidSimpleSegment(localWS) {
+	if !ok || !IsValidSessionName(sessionName) || !IsValidSimpleSegment(localWS) {
 		return "", "", "", fmt.Errorf("%w: %q", ErrInvalidWorkspaceID, workspaceID)
 	}
-	return rt, sessionName, localWS, nil
+	return RuntimeCore, sessionName, localWS, nil
 }
 
-// FormatTabID formats a canonical herdr-tui tab identifier (tui:<session>:<local_tab_id>).
-func FormatTabID(sessionName, localTabID string) string {
-	return "tui:" + sessionName + ":" + localTabID
-}
-
-// FormatPaneID formats a canonical pane identifier (tui:<session>:<local_pane_id> or core:<session>:<addr>).
+// FormatPaneID formats a canonical pane identifier (core:<session>:<addr>).
 func FormatPaneID(runtime, sessionName, localPaneID string) string {
-	pfx, ok := runtimePrefix(runtime)
-	if !ok {
+	if runtime != RuntimeCore || !IsValidSessionName(sessionName) {
 		return ""
 	}
-	return pfx + ":" + sessionName + ":" + localPaneID
+	return "core:" + sessionName + ":" + localPaneID
 }
 
-// ParsePaneID parses a canonical tui:<session>:<pane_id>, canonical core:<session>:<addr>, or legacy bare <addr>.
+// ParsePaneID parses a canonical core:<session>:<addr> or legacy bare <addr> (resolving to session "default").
 func ParsePaneID(paneID string) (ParsedPaneID, error) {
 	if len(paneID) == 0 || len(paneID) > MaxIdentifierBytes || strings.HasPrefix(paneID, "-") || !canonicalIDRe.MatchString(paneID) {
 		return ParsedPaneID{}, fmt.Errorf("%w: %q", ErrInvalidPaneID, paneID)
@@ -170,30 +134,20 @@ func ParsePaneID(paneID string) (ParsedPaneID, error) {
 		}
 		return ParsedPaneID{
 			Runtime:     RuntimeCore,
+			SessionName: "default",
 			LocalPaneID: paneID,
 			LegacyBare:  true,
 		}, nil
 	}
-	rt, ok := prefixToRuntime(pfx)
-	if !ok {
+	if pfx != "core" {
 		return ParsedPaneID{}, fmt.Errorf("%w: %q", ErrInvalidPaneID, paneID)
 	}
 	sessionName, localPane, ok := strings.Cut(afterPfx, ":")
-	if !ok || !IsValidSimpleSegment(sessionName) {
+	if !ok || !IsValidSessionName(sessionName) || !IsValidSimpleSegment(localPane) {
 		return ParsedPaneID{}, fmt.Errorf("%w: %q", ErrInvalidPaneID, paneID)
 	}
-	switch rt {
-	case RuntimeTUI:
-		if !IsValidLocalSubID(localPane) {
-			return ParsedPaneID{}, fmt.Errorf("%w: %q", ErrInvalidPaneID, paneID)
-		}
-	case RuntimeCore:
-		if !IsValidSimpleSegment(localPane) {
-			return ParsedPaneID{}, fmt.Errorf("%w: %q", ErrInvalidPaneID, paneID)
-		}
-	}
 	return ParsedPaneID{
-		Runtime:     rt,
+		Runtime:     RuntimeCore,
 		SessionName: sessionName,
 		LocalPaneID: localPane,
 	}, nil

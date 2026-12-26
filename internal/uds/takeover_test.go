@@ -30,12 +30,12 @@ type recordingHerdrClient struct {
 	createdRuns int
 }
 
-func (r *recordingHerdrClient) SendInput(_ context.Context, _ string, data []byte) error {
+func (r *recordingHerdrClient) SendInput(_ context.Context, _, _ string, data []byte) error {
 	r.sentInputs = append(r.sentInputs, append([]byte(nil), data...))
 	return nil
 }
 
-func (r *recordingHerdrClient) ResizeTerminal(_ context.Context, _ string, cols, rows int) error {
+func (r *recordingHerdrClient) ResizeTerminal(_ context.Context, _, _ string, cols, rows int) error {
 	if r.resizeError != nil {
 		return r.resizeError
 	}
@@ -43,9 +43,10 @@ func (r *recordingHerdrClient) ResizeTerminal(_ context.Context, _ string, cols,
 	return nil
 }
 
-func (r *recordingHerdrClient) CreateTerminal(_ context.Context, cwd, name string, command []string) (herdr.RawTerminal, error) {
+func (r *recordingHerdrClient) CreateTerminal(_ context.Context, sessionName, cwd, name string, command []string) (herdr.RawTerminal, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.ensureMaps()
 	r.createdRuns++
 	addr := fmt.Sprintf("t%d", 10+r.createdRuns)
 	if name == "" {
@@ -60,58 +61,8 @@ func (r *recordingHerdrClient) CreateTerminal(_ context.Context, cwd, name strin
 		Cwd:              cwd,
 		Foreground:       &herdr.RawForeground{Cwd: cwd, Argv: command},
 	}
-	r.terminals = append(r.terminals, term)
+	r.terminals[sessionName] = append(r.terminals[sessionName], term)
 	return term, nil
-}
-
-type stubUDSCreateTUIClient struct {
-	sessions   []herdr.TUISessionEntry
-	snapshots  map[string]herdr.TUISessionSnapshot
-	createdCnt int
-}
-
-func (s *stubUDSCreateTUIClient) ListSessions(context.Context) ([]herdr.TUISessionEntry, error) {
-	return s.sessions, nil
-}
-
-func (s *stubUDSCreateTUIClient) Snapshot(_ context.Context, name string) (herdr.TUISessionSnapshot, error) {
-	snap, ok := s.snapshots[name]
-	if !ok {
-		return herdr.TUISessionSnapshot{}, herdr.ErrSessionNotFound
-	}
-	return snap, nil
-}
-
-func (s *stubUDSCreateTUIClient) ReadScrollback(context.Context, string, string, int) ([]string, error) {
-	return nil, nil
-}
-
-func (s *stubUDSCreateTUIClient) SendInput(context.Context, string, string, []byte) error {
-	return nil
-}
-
-func (s *stubUDSCreateTUIClient) ResizePane(context.Context, string, string, int, int) error {
-	return nil
-}
-
-func (s *stubUDSCreateTUIClient) CreatePane(_ context.Context, req herdr.TUICreateRequest) (string, error) {
-	s.createdCnt++
-	snap := s.snapshots[req.SessionName]
-	newID := fmt.Sprintf("%s:p%d", req.LocalWorkspaceID, len(snap.Panes)+1)
-	name := req.Name
-	if name == "" {
-		name = newID
-	}
-	snap.Panes = append(snap.Panes, herdr.TUIPaneInfo{
-		ID:            newID,
-		WorkspaceID:   req.LocalWorkspaceID,
-		TabID:         req.LocalWorkspaceID + ":t1",
-		Name:          name,
-		Cwd:           req.Cwd,
-		ForegroundCwd: req.Cwd,
-	})
-	s.snapshots[req.SessionName] = snap
-	return newID, nil
 }
 
 var _ = Describe("UDS Step-Up HMAC takeover, workspaces.list, filtered panes.list, and user pane.create endpoints", func() {
@@ -124,14 +75,16 @@ var _ = Describe("UDS Step-Up HMAC takeover, workspaces.list, filtered panes.lis
 			memHerdrClient: memHerdrClient{
 				running: true,
 				core:    herdr.CoreInfo{ID: "core_default", PID: 555, Version: "0.1.23"},
-				terminals: []herdr.RawTerminal{
-					{
-						Address:          "t3",
-						Name:             "worker-1",
-						State:            "live",
-						CreatedMs:        1798000000000,
-						ProgramStartedMs: 1798000000500,
-						Cwd:              "/Users/example/src/project",
+				terminals: map[string][]herdr.RawTerminal{
+					"default": {
+						{
+							Address:          "t3",
+							Name:             "worker-1",
+							State:            "live",
+							CreatedMs:        1798000000000,
+							ProgramStartedMs: 1798000000500,
+							Cwd:              "/Users/example/src/project",
+						},
 					},
 				},
 			},
@@ -256,7 +209,7 @@ var _ = Describe("UDS Step-Up HMAC takeover, workspaces.list, filtered panes.lis
 		Expect(string(auditBytes)).To(ContainSubstring(fmt.Sprintf(`"byte_count":%d`, len(secretCommand))))
 	})
 
-	It("serves workspaces.list, filtered panes.list, and stepup.key-verified pane.create across herdr-tui and herdr-core", func() {
+	It("serves workspaces.list, filtered panes.list, and stepup.key-verified pane.create across multiple herdr-core sessions", func() {
 		t0 := time.Unix(1798000000, 0).UTC()
 		clock := security.NewManualClock(t0)
 		key := bytes.Repeat([]byte{0x6b}, security.StepupKeySize)
@@ -267,45 +220,44 @@ var _ = Describe("UDS Step-Up HMAC takeover, workspaces.list, filtered panes.lis
 
 		realRepoDir := filepath.Join(tmpBase, "repo")
 		Expect(os.MkdirAll(realRepoDir, 0o700)).To(Succeed())
+		resolvedRepoDir, err := filepath.EvalSymlinks(realRepoDir)
+		Expect(err).NotTo(HaveOccurred())
+		workWSID := herdr.FormatWorkspaceID(herdr.RuntimeCore, "work", herdr.DeriveCoreWorkspaceLocalID(resolvedRepoDir))
 
-		tuiClient := &stubUDSCreateTUIClient{
-			sessions: []herdr.TUISessionEntry{
-				{Name: "rk-aquarium", Running: true, PID: 41200, Version: "0.9.5", Protocol: 22},
-			},
-			snapshots: map[string]herdr.TUISessionSnapshot{
-				"rk-aquarium": {
-					Workspaces: []herdr.TUIWorkspaceInfo{
-						{ID: "w1", Name: "airlock", Cwd: realRepoDir},
-					},
-					Tabs: []herdr.TUITabInfo{
-						{ID: "w1:t1", WorkspaceID: "w1", Name: "main", Focused: true, PaneIDs: []string{"w1:p1"}},
-					},
-					Panes: []herdr.TUIPaneInfo{
-						{ID: "w1:p1", WorkspaceID: "w1", TabID: "w1:t1", Name: "worker-1", Cwd: realRepoDir},
-					},
-				},
-			},
-		}
 		coreClient := &recordingHerdrClient{
 			memHerdrClient: memHerdrClient{
 				running: true,
-				core:    herdr.CoreInfo{ID: "core_default", PID: 555, Version: "0.1.23"},
-				terminals: []herdr.RawTerminal{
-					{
-						Address:          "t3",
-						Name:             "bg-1",
-						State:            "live",
-						CreatedMs:        1798000000000,
-						ProgramStartedMs: 1798000000500,
-						Cwd:              realRepoDir,
+				sessions: map[string]herdr.CoreInfo{
+					"default": {ID: "core_default", PID: 555, Version: "0.1.23"},
+					"work":    {ID: "core_work", PID: 556, Version: "0.1.23"},
+				},
+				terminals: map[string][]herdr.RawTerminal{
+					"default": {
+						{
+							Address:          "t3",
+							Name:             "bg-1",
+							State:            "live",
+							CreatedMs:        1798000000000,
+							ProgramStartedMs: 1798000000500,
+							Cwd:              resolvedRepoDir,
+						},
+					},
+					"work": {
+						{
+							Address:          "t1",
+							Name:             "c-worker-1",
+							State:            "live",
+							CreatedMs:        1798000000000,
+							ProgramStartedMs: 1798000000500,
+							Cwd:              resolvedRepoDir,
+						},
 					},
 				},
 			},
 		}
 
-		tuiBridge := herdr.NewTUIBridge(tuiClient, emptyGitResolver{}, nil, clock.Now)
 		coreBridge := herdr.NewBridge(coreClient, emptyGitResolver{}, nil, clock.Now)
-		router := herdr.NewRuntimeRouter(tuiBridge, coreBridge)
+		router := herdr.NewRuntimeRouter(coreBridge)
 
 		paths, err := config.ResolvePaths(func(k string) string {
 			if k == "AIRLOCK_HOME" {
@@ -320,17 +272,22 @@ var _ = Describe("UDS Step-Up HMAC takeover, workspaces.list, filtered panes.lis
 		Expect(err).NotTo(HaveOccurred())
 		defer func() { _ = closer.Close() }()
 
-		// 1. GET /api/v1/workspaces and filtered GET /api/v1/panes.
+		// 1. GET /api/v1/workspaces and filtered GET /api/v1/panes across multi-session core.
 		recWS := httptest.NewRecorder()
-		handler.ServeHTTP(recWS, httptest.NewRequest(http.MethodGet, "http://localhost/api/v1/workspaces?session_id=tui:rk-aquarium", nil))
+		handler.ServeHTTP(recWS, httptest.NewRequest(http.MethodGet, "http://localhost/api/v1/workspaces?session_id=core:work", nil))
 		Expect(recWS.Code).To(Equal(http.StatusOK))
-		Expect(recWS.Body.String()).To(ContainSubstring(`"workspace_id":"tui:rk-aquarium:w1"`))
+		Expect(recWS.Body.String()).To(ContainSubstring(fmt.Sprintf(`"workspace_id":%q`, workWSID)))
 
 		recPanes := httptest.NewRecorder()
-		handler.ServeHTTP(recPanes, httptest.NewRequest(http.MethodGet, "http://localhost/api/v1/panes?runtime=herdr-tui&workspace_id=tui:rk-aquarium:w1", nil))
+		handler.ServeHTTP(recPanes, httptest.NewRequest(http.MethodGet, "http://localhost/api/v1/panes?session_id=core:work&workspace_id="+workWSID, nil))
 		Expect(recPanes.Code).To(Equal(http.StatusOK))
-		Expect(recPanes.Body.String()).To(ContainSubstring(`"pane_id":"tui:rk-aquarium:w1:p1"`))
+		Expect(recPanes.Body.String()).To(ContainSubstring(`"pane_id":"core:work:t1"`))
 		Expect(recPanes.Body.String()).NotTo(ContainSubstring(`"core:default:t3"`))
+
+		// Legacy tui: session_id is rejected with 400 INVALID_REQUEST.
+		recLegacyTUI := httptest.NewRecorder()
+		handler.ServeHTTP(recLegacyTUI, httptest.NewRequest(http.MethodGet, "http://localhost/api/v1/workspaces?session_id=tui:rk-aquarium", nil))
+		Expect(recLegacyTUI.Code).To(Equal(http.StatusBadRequest))
 
 		// 2. Aquarium-Actor: agent is rejected unconditionally with 400 INVALID_REQUEST.
 		recAgent := httptest.NewRecorder()
@@ -343,10 +300,10 @@ var _ = Describe("UDS Step-Up HMAC takeover, workspaces.list, filtered panes.lis
 		unanchoredTok, _ := security.SignCreateToken(key, security.CreateStepupClaims{
 			V:               1,
 			Operation:       security.OperationPaneCreate,
-			SessionID:       "tui:rk-aquarium",
+			SessionID:       "core:work",
 			WorkspaceID:     "",
 			TargetPaneID:    "",
-			Mode:            "split-right",
+			Mode:            "background",
 			Cwd:             "",
 			Command:         []string{},
 			PrincipalRef:    "gul-session:7f3c0d1e9a2b4c5d",
@@ -360,7 +317,7 @@ var _ = Describe("UDS Step-Up HMAC takeover, workspaces.list, filtered panes.lis
 		handler.ServeHTTP(recUnanchored, httptest.NewRequest(
 			http.MethodPost,
 			"http://localhost/api/v1/panes",
-			strings.NewReader(fmt.Sprintf(`{"session_id":"tui:rk-aquarium","stepup_token":%q}`, unanchoredTok)),
+			strings.NewReader(fmt.Sprintf(`{"session_id":"core:work","stepup_token":%q}`, unanchoredTok)),
 		))
 		Expect(recUnanchored.Code).To(Equal(http.StatusBadRequest))
 
@@ -390,14 +347,14 @@ var _ = Describe("UDS Step-Up HMAC takeover, workspaces.list, filtered panes.lis
 		Expect(recIncompat.Code).To(Equal(http.StatusUnprocessableEntity))
 		Expect(recIncompat.Body.String()).To(ContainSubstring(`"TARGET_INCOMPATIBLE"`))
 
-		// 5. Valid anchored TUI pane.create succeeds once, logs redacted pane_created, and rejects replayed nonce with 403 STEPUP_REQUIRED!
-		validTUITok, _ := security.SignCreateToken(key, security.CreateStepupClaims{
+		// 5. Valid anchored core:work pane.create succeeds once, logs redacted pane_created, and rejects replayed nonce with 403 STEPUP_REQUIRED.
+		validWorkTok, _ := security.SignCreateToken(key, security.CreateStepupClaims{
 			V:               1,
 			Operation:       security.OperationPaneCreate,
-			SessionID:       "tui:rk-aquarium",
-			WorkspaceID:     "tui:rk-aquarium:w1",
-			TargetPaneID:    "tui:rk-aquarium:w1:p1",
-			Mode:            "split-right",
+			SessionID:       "core:work",
+			WorkspaceID:     workWSID,
+			TargetPaneID:    "core:work:t1",
+			Mode:            "background",
 			Cwd:             "",
 			Command:         []string{"zsh", "-c", "secret-arg"},
 			PrincipalRef:    "gul-session:7f3c0d1e9a2b4c5d",
@@ -405,23 +362,23 @@ var _ = Describe("UDS Step-Up HMAC takeover, workspaces.list, filtered panes.lis
 			Origin:          "local",
 			IssuedAt:        t0.Unix(),
 			ExpiresAt:       t0.Unix() + 300,
-			Nonce:           "nonce_valid_tui_0123456789abc",
+			Nonce:           "nonce_valid_work_0123456789ab",
 		})
 		createBody := fmt.Sprintf(
-			`{"session_id":"tui:rk-aquarium","workspace_id":"tui:rk-aquarium:w1","target_pane_id":"tui:rk-aquarium:w1:p1","mode":"split-right","name":"shell-2","command":["zsh","-c","secret-arg"],"stepup_token":%q}`,
-			validTUITok,
+			`{"session_id":"core:work","workspace_id":%q,"target_pane_id":"core:work:t1","mode":"background","name":"shell-2","command":["zsh","-c","secret-arg"],"stepup_token":%q}`,
+			workWSID, validWorkTok,
 		)
 		recCreate := httptest.NewRecorder()
 		handler.ServeHTTP(recCreate, httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/panes", strings.NewReader(createBody)))
 		Expect(recCreate.Code).To(Equal(http.StatusOK), recCreate.Body.String())
-		Expect(recCreate.Body.String()).To(ContainSubstring(`"pane_id":"tui:rk-aquarium:w1:p2"`))
+		Expect(recCreate.Body.String()).To(ContainSubstring(`"pane_id":"core:work:t11"`))
 
 		recReplay := httptest.NewRecorder()
 		handler.ServeHTTP(recReplay, httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/panes", strings.NewReader(createBody)))
 		Expect(recReplay.Code).To(Equal(http.StatusForbidden))
 		Expect(recReplay.Body.String()).To(ContainSubstring(`"STEPUP_REQUIRED"`))
 
-		// 6. Valid anchored herdr-core background pane.create succeeds.
+		// 6. Valid anchored core:default background pane.create succeeds.
 		validCoreTok, _ := security.SignCreateToken(key, security.CreateStepupClaims{
 			V:               1,
 			Operation:       security.OperationPaneCreate,
@@ -445,12 +402,12 @@ var _ = Describe("UDS Step-Up HMAC takeover, workspaces.list, filtered panes.lis
 			strings.NewReader(fmt.Sprintf(`{"session_id":"core:default","target_pane_id":"core:default:t3","name":"bg-2","stepup_token":%q}`, validCoreTok)),
 		))
 		Expect(recCoreCreate.Code).To(Equal(http.StatusOK), recCoreCreate.Body.String())
-		Expect(recCoreCreate.Body.String()).To(ContainSubstring(`"pane_id":"core:default:t11"`))
+		Expect(recCoreCreate.Body.String()).To(ContainSubstring(`"pane_id":"core:default:t12"`))
 
 		auditRaw, err := os.ReadFile(paths.AuditLogPath)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(string(auditRaw)).To(ContainSubstring(`"event":"pane_created"`))
 		Expect(string(auditRaw)).NotTo(ContainSubstring("secret-arg"))
-		Expect(string(auditRaw)).NotTo(ContainSubstring(validTUITok))
+		Expect(string(auditRaw)).NotTo(ContainSubstring(validWorkTok))
 	})
 })

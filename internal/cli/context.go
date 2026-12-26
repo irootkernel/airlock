@@ -64,7 +64,7 @@ func runContext(pf parsedFlags, stdout, stderr io.Writer, opts Options) int {
 		router := opts.HerdrRouter
 		if router == nil {
 			if opts.HerdrBridge != nil {
-				router = herdr.NewRuntimeRouter(nil, opts.HerdrBridge)
+				router = herdr.NewRuntimeRouter(opts.HerdrBridge)
 			} else {
 				router = herdr.NewDefaultRuntimeRouter(opts.Getenv, opts.Environ, opts.Now)
 			}

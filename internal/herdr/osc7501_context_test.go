@@ -1,7 +1,13 @@
 package herdr_test
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +15,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"airlock/internal/config"
 	"airlock/internal/herdr"
 )
 
@@ -19,34 +26,56 @@ func TestHerdrGinkgoSuite(t *testing.T) {
 
 type fakeHerdrClient struct {
 	core        herdr.CoreInfo
-	sessionName string
 	running     bool
 	terminals   []herdr.RawTerminal
 	scrollback  map[string][]string
+	statusCalls int
+	getCalls    int
+	listCalls   int
 }
 
-func (f *fakeHerdrClient) SessionName() string {
-	if f.sessionName != "" {
-		return f.sessionName
+func (f *fakeHerdrClient) DiscoverSessions(context.Context) ([]herdr.DiscoveredSession, error) {
+	if !f.running {
+		return []herdr.DiscoveredSession{{
+			SessionName: "default",
+			SessionID:   "core:default",
+			State:       "stopped",
+			IsDefault:   true,
+			Deletable:   false,
+		}}, nil
 	}
-	return "default"
+	return []herdr.DiscoveredSession{{
+		SessionName: "default",
+		SessionID:   "core:default",
+		State:       "running",
+		IsDefault:   true,
+		Deletable:   false,
+		CoreID:      f.core.ID,
+		PID:         f.core.PID,
+		Version:     f.core.Version,
+		LivePanes:   len(f.terminals),
+		TotalPanes:  len(f.terminals),
+	}}, nil
 }
 
-func (f *fakeHerdrClient) ServerStatus(context.Context) (herdr.CoreInfo, error) {
+func (f *fakeHerdrClient) ServerStatus(context.Context, string) (herdr.CoreInfo, error) {
+	f.statusCalls++
 	if !f.running {
 		return herdr.CoreInfo{}, herdr.ErrUnavailable
 	}
 	return f.core, nil
 }
 
-func (f *fakeHerdrClient) ListTerminals(context.Context) ([]herdr.RawTerminal, error) {
+func (f *fakeHerdrClient) ListTerminals(context.Context, string) ([]herdr.RawTerminal, error) {
+	f.listCalls++
 	if !f.running {
 		return nil, herdr.ErrUnavailable
 	}
 	return f.terminals, nil
 }
 
-func (f *fakeHerdrClient) GetTerminal(_ context.Context, addr string) (herdr.RawTerminal, error) {
+func (f *fakeHerdrClient) GetTerminal(_ context.Context, _, addr string) (herdr.RawTerminal, error) {
+	f.getCalls++
 	if !f.running {
 		return herdr.RawTerminal{}, herdr.ErrUnavailable
 	}
@@ -58,7 +87,7 @@ func (f *fakeHerdrClient) GetTerminal(_ context.Context, addr string) (herdr.Raw
 	return herdr.RawTerminal{}, herdr.ErrPaneNotFound
 }
 
-func (f *fakeHerdrClient) ReadScrollback(_ context.Context, addr string, lines int) ([]string, error) {
+func (f *fakeHerdrClient) ReadScrollback(_ context.Context, _, addr string, lines int) ([]string, error) {
 	sb, ok := f.scrollback[addr]
 	if !ok {
 		return nil, herdr.ErrPaneNotFound
@@ -69,11 +98,11 @@ func (f *fakeHerdrClient) ReadScrollback(_ context.Context, addr string, lines i
 	return sb, nil
 }
 
-func (f *fakeHerdrClient) SendInput(context.Context, string, []byte) error {
+func (f *fakeHerdrClient) SendInput(context.Context, string, string, []byte) error {
 	return nil
 }
 
-func (f *fakeHerdrClient) ResizeTerminal(context.Context, string, int, int) error {
+func (f *fakeHerdrClient) ResizeTerminal(context.Context, string, string, int, int) error {
 	return herdr.ErrTargetIncompatible
 }
 
@@ -89,47 +118,417 @@ func (s staticGitResolver) ResolveGitWorkspace(_ context.Context, cwd string) he
 	return s.info[cwd]
 }
 
-var _ = Describe("Canonical tui:/core: addressing, hc 0.1.23+ input/cwd reconciliation, and OSC 7501 / I5 relay", func() {
-	It("parses canonical tui:/core: identifiers within 128 chars, preserves legacy bare lookup, and rejects unsafe or overlong IDs", func() {
-		pTUI, err := herdr.ParsePaneID("tui:rk-aquarium:w1:p1")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(pTUI.Runtime).To(Equal(herdr.RuntimeTUI))
-		Expect(pTUI.SessionName).To(Equal("rk-aquarium"))
-		Expect(pTUI.LocalPaneID).To(Equal("w1:p1"))
-		Expect(pTUI.LegacyBare).To(BeFalse())
+func startMockHCSocket(sockPath, coreID string, pid int, version string, live, finished int) func() {
+	Expect(len(sockPath)).To(BeNumerically("<=", config.MaxSocketPathBytes))
+	Expect(os.MkdirAll(filepath.Dir(sockPath), 0o700)).To(Succeed())
+	ln, err := net.Listen("unix", sockPath)
+	Expect(err).NotTo(HaveOccurred())
 
-		pCore, err := herdr.ParsePaneID("core:default:t3")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				scanner := bufio.NewScanner(c)
+				for scanner.Scan() {
+					var req struct {
+						ID     int    `json:"id"`
+						Method string `json:"method"`
+					}
+					if json.Unmarshal(scanner.Bytes(), &req) != nil {
+						return
+					}
+					var resp map[string]any
+					switch req.Method {
+					case "hello":
+						resp = map[string]any{
+							"jsonrpc": "2.0",
+							"id":      req.ID,
+							"result": map[string]any{
+								"generation": 7,
+								"version":    version,
+							},
+						}
+					case "server.status":
+						resp = map[string]any{
+							"jsonrpc": "2.0",
+							"id":      req.ID,
+							"result": map[string]any{
+								"core": map[string]any{
+									"id":      coreID,
+									"version": version,
+								},
+								"pid":      pid,
+								"version":  version,
+								"live":     live,
+								"finished": finished,
+							},
+						}
+					default:
+						return
+					}
+					raw, _ := json.Marshal(resp)
+					_, _ = c.Write(append(raw, '\n'))
+				}
+			}(conn)
+		}
+	}()
+
+	return func() {
+		_ = ln.Close()
+		<-done
+	}
+}
+
+var _ = Describe("Single-runtime herdr-core addressing, AF_UNIX discovery, input/cwd reconciliation, and OSC 7501 / I5 relay", func() {
+	It("scrubs AQUARIUM_CONTEXT, HC_SOCKET, HC_SESSION, HC_TERMINAL_*, and HERDR_* and sets HC_SESSION", func() {
+		input := []string{
+			"PATH=/usr/bin",
+			"HOME=/Users/example",
+			"AQUARIUM_CONTEXT={\"refs\":[]}",
+			"HC_SOCKET=/tmp/old.sock",
+			"HC_SESSION=old-session",
+			"HC_TERMINAL_ID=t99",
+			"HC_TERMINAL_NAME=old",
+			"HERDR_SOCKET=/tmp/herdr.sock",
+			"HERDR_SESSION=rk-aquarium",
+			"LANG=en_US.UTF-8",
+		}
+		got := config.ScrubHerdrChildEnv(input, "work-1")
+		Expect(got).To(Equal([]string{
+			"PATH=/usr/bin",
+			"HOME=/Users/example",
+			"LANG=en_US.UTF-8",
+			"HC_SESSION=work-1",
+		}))
+
+		gotEmpty := config.ScrubHerdrChildEnv(input, "")
+		Expect(gotEmpty).To(Equal([]string{
+			"PATH=/usr/bin",
+			"HOME=/Users/example",
+			"LANG=en_US.UTF-8",
+		}))
+	})
+
+	It("validates dot-free session names, normalizes core:<name>/bare <name>, parses core:/legacy bare pane IDs, and rejects tui: or unsafe IDs", func() {
+		Expect(herdr.IsValidSessionName("default")).To(BeTrue())
+		Expect(herdr.IsValidSessionName("rk_work-01")).To(BeTrue())
+		Expect(herdr.IsValidSessionName(strings.Repeat("a", 28))).To(BeTrue())
+
+		for _, badName := range []string{
+			"",
+			".",
+			"..",
+			"a.b",
+			"a/b",
+			"-bad",
+			"Upper",
+			strings.Repeat("a", 29),
+		} {
+			Expect(herdr.IsValidSessionName(badName)).To(BeFalse(), "expected invalid session name %q", badName)
+		}
+
+		name, canon, err := herdr.NormalizeSessionID("core:work-1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(name).To(Equal("work-1"))
+		Expect(canon).To(Equal("core:work-1"))
+
+		name, canon, err = herdr.NormalizeSessionID("work-1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(name).To(Equal("work-1"))
+		Expect(canon).To(Equal("core:work-1"))
+
+		for _, badSess := range []string{"", "tui:rk-aquarium", "core:bad.dot", "core:-bad", "core:a/b", "core:" + strings.Repeat("z", 29)} {
+			_, _, normErr := herdr.NormalizeSessionID(badSess)
+			Expect(normErr).To(HaveOccurred(), "expected rejection for %q", badSess)
+		}
+
+		pCore, err := herdr.ParsePaneID("core:work-1:t3")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pCore.Runtime).To(Equal(herdr.RuntimeCore))
-		Expect(pCore.SessionName).To(Equal("default"))
+		Expect(pCore.SessionName).To(Equal("work-1"))
 		Expect(pCore.LocalPaneID).To(Equal("t3"))
 		Expect(pCore.LegacyBare).To(BeFalse())
 
 		pBare, err := herdr.ParsePaneID("t3")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pBare.Runtime).To(Equal(herdr.RuntimeCore))
+		Expect(pBare.SessionName).To(Equal("default"))
 		Expect(pBare.LocalPaneID).To(Equal("t3"))
 		Expect(pBare.LegacyBare).To(BeTrue())
-
-		rt, sess, ws, err := herdr.ParseWorkspaceID("tui:rk-product:w2")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(rt).To(Equal(herdr.RuntimeTUI))
-		Expect(sess).To(Equal("rk-product"))
-		Expect(ws).To(Equal("w2"))
 
 		for _, bad := range []string{
 			"",
 			"-flag",
-			"tui:-bad:w1:p1",
-			"tui:rk-aquarium:-p1",
+			"tui:rk-aquarium:w1:p1",
+			"core:bad.dot:t3",
+			"core:a/b:t3",
+			"core:-bad:t3",
 			"core:default:w1:p1",
 			"unknown:default:t3",
-			"tui:rk-aquarium/escape:w1:p1",
-			"tui:rk-aquarium:" + strings.Repeat("p", 120),
+			"core:" + strings.Repeat("a", 29) + ":t3",
 		} {
 			_, badErr := herdr.ParsePaneID(bad)
 			Expect(badErr).To(HaveOccurred(), "expected rejection for %q", bad)
 		}
+	})
+
+	It("discovers sessions via non-starting AF_UNIX JSON-RPC 2.0 probe, synthesizes default, and skips symlinks", func() {
+		xdgBase, err := os.MkdirTemp("/tmp", "al-hc-*")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(xdgBase) })
+
+		stateDir := filepath.Join(xdgBase, "herdr-core")
+		Expect(os.MkdirAll(stateDir, 0o700)).To(Succeed())
+
+		// Create a running non-default session "alpha" and a stopped session "beta".
+		alphaSock := filepath.Join(stateDir, "alpha", "alpha.sock")
+		stopAlpha := startMockHCSocket(alphaSock, "core_alpha", 4242, "0.1.23", 2, 1)
+		DeferCleanup(stopAlpha)
+
+		Expect(os.MkdirAll(filepath.Join(stateDir, "beta"), 0o700)).To(Succeed())
+
+		// Create a symlink dir that must be ignored silently.
+		targetDir := filepath.Join(xdgBase, "real-evil")
+		Expect(os.MkdirAll(targetDir, 0o700)).To(Succeed())
+		Expect(os.Symlink(targetDir, filepath.Join(stateDir, "symdir"))).To(Succeed())
+
+		// Create an invalid dot-containing dir name that must be ignored.
+		Expect(os.MkdirAll(filepath.Join(stateDir, "bad.name"), 0o700)).To(Succeed())
+
+		getenv := func(k string) string {
+			if k == "XDG_STATE_HOME" {
+				return xdgBase
+			}
+			return ""
+		}
+
+		// Direct ProbeSessionSocket check.
+		probe := herdr.ProbeSessionSocket(context.Background(), alphaSock)
+		Expect(probe.Reachable).To(BeTrue())
+		Expect(probe.CoreID).To(Equal("core_alpha"))
+		Expect(probe.PID).To(Equal(4242))
+		Expect(probe.Version).To(Equal("0.1.23"))
+		Expect(probe.LivePanes).To(Equal(2))
+		Expect(probe.TotalPanes).To(Equal(3))
+
+		// DiscoverSessions synthesizes default first, sorts alpha then beta, and ignores symdir/bad.name.
+		sessions, err := herdr.DiscoverSessions(context.Background(), getenv)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(sessions).To(HaveLen(3))
+
+		Expect(sessions[0].SessionName).To(Equal("default"))
+		Expect(sessions[0].SessionID).To(Equal("core:default"))
+		Expect(sessions[0].State).To(Equal("stopped"))
+		Expect(sessions[0].IsDefault).To(BeTrue())
+		Expect(sessions[0].Deletable).To(BeFalse())
+
+		Expect(sessions[1].SessionName).To(Equal("alpha"))
+		Expect(sessions[1].SessionID).To(Equal("core:alpha"))
+		Expect(sessions[1].State).To(Equal("running"))
+		Expect(sessions[1].IsDefault).To(BeFalse())
+		Expect(sessions[1].Deletable).To(BeTrue())
+		Expect(sessions[1].CoreID).To(Equal("core_alpha"))
+		Expect(sessions[1].PID).To(Equal(4242))
+		Expect(sessions[1].LivePanes).To(Equal(2))
+		Expect(sessions[1].TotalPanes).To(Equal(3))
+
+		Expect(sessions[2].SessionName).To(Equal("beta"))
+		Expect(sessions[2].State).To(Equal("stopped"))
+		Expect(sessions[2].IsDefault).To(BeFalse())
+		Expect(sessions[2].Deletable).To(BeTrue())
+	})
+
+	It("rejects symlinked default session dir, non-2.0 jsonrpc replies, and isolates per-socket probe timeouts", func() {
+		xdgBase, err := os.MkdirTemp("/tmp", "al-hcr-*")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(xdgBase) })
+
+		stateDir := filepath.Join(xdgBase, "herdr-core")
+		Expect(os.MkdirAll(stateDir, 0o700)).To(Succeed())
+
+		// F1: symlinked "default" pointing to a real running default.sock must remain stopped and unprobed.
+		realDefaultDir := filepath.Join(xdgBase, "real-default")
+		stopRealDefault := startMockHCSocket(filepath.Join(realDefaultDir, "default.sock"), "core_sym", 1010, "0.1.23", 1, 0)
+		DeferCleanup(stopRealDefault)
+		Expect(os.Symlink(realDefaultDir, filepath.Join(stateDir, "default"))).To(Succeed())
+
+		// F3: server returning jsonrpc "1.0" must fail ProbeSessionSocket.
+		badVerSock := filepath.Join(stateDir, "badver", "badver.sock")
+		Expect(os.MkdirAll(filepath.Dir(badVerSock), 0o700)).To(Succeed())
+		badLn, err := net.Listen("unix", badVerSock)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = badLn.Close() })
+		go func() {
+			for {
+				c, aErr := badLn.Accept()
+				if aErr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer func() { _ = conn.Close() }()
+					_, _ = conn.Write([]byte(`{"jsonrpc":"1.0","id":1,"result":{"generation":1,"version":"0.1.23"}}` + "\n"))
+				}(c)
+			}
+		}()
+		Expect(herdr.ProbeSessionSocket(context.Background(), badVerSock).Reachable).To(BeFalse())
+
+		// F4: stalled socket "a-hang" must not exhaust timeout for subsequent healthy socket "z-ok".
+		hangSock := filepath.Join(stateDir, "a-hang", "a-hang.sock")
+		Expect(os.MkdirAll(filepath.Dir(hangSock), 0o700)).To(Succeed())
+		hangLn, err := net.Listen("unix", hangSock)
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = hangLn.Close() })
+		go func() {
+			for {
+				c, aErr := hangLn.Accept()
+				if aErr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer func() { _ = conn.Close() }()
+					time.Sleep(800 * time.Millisecond)
+				}(c)
+			}
+		}()
+
+		zSock := filepath.Join(stateDir, "z-ok", "z-ok.sock")
+		stopZ := startMockHCSocket(zSock, "core_z", 2020, "0.1.23", 1, 0)
+		DeferCleanup(stopZ)
+
+		getenv := func(k string) string {
+			if k == "XDG_STATE_HOME" {
+				return xdgBase
+			}
+			return ""
+		}
+
+		// Caller gives >500ms budget so stalled a-hang does not prevent z-ok from being probed.
+		discCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		sessions, err := herdr.DiscoverSessions(discCtx, getenv)
+		Expect(err).NotTo(HaveOccurred())
+
+		byName := make(map[string]herdr.DiscoveredSession, len(sessions))
+		for _, s := range sessions {
+			byName[s.SessionName] = s
+		}
+		Expect(byName["default"].State).To(Equal("stopped"))
+		Expect(byName["default"].SocketPath).To(BeEmpty())
+		Expect(byName["badver"].State).To(Equal("stopped"))
+		Expect(byName["a-hang"].State).To(Equal("stopped"))
+		Expect(byName["z-ok"].State).To(Equal("running"))
+		Expect(byName["z-ok"].CoreID).To(Equal("core_z"))
+	})
+
+	It("projects [C] <role>-<id> DisplayName, AgentPane, HerdrSpace, and HerdrTab metadata", func() {
+		fixedNow := time.Date(2026, 12, 23, 2, 0, 0, 0, time.UTC)
+		client := &fakeHerdrClient{
+			running: true,
+			core:    herdr.CoreInfo{ID: "core_default", PID: 100, Version: "0.1.23"},
+			terminals: []herdr.RawTerminal{
+				{
+					Address: "t1",
+					Name:    "c-worker-01",
+					State:   "live",
+					Cwd:     "/tmp",
+					Labels: map[string]string{
+						"herdr.space": "space-a",
+						"herdr.tab":   "tab-1",
+					},
+				},
+				{
+					Address: "t2",
+					Name:    "shell",
+					State:   "live",
+					Cwd:     "/tmp",
+					Labels: map[string]string{
+						"owner": "tether",
+					},
+				},
+				{
+					Address: "t3",
+					Name:    "c-_worker-01",
+					State:   "live",
+					Cwd:     "/tmp",
+				},
+				{
+					Address: "t4",
+					Name:    "plain",
+					State:   "live",
+					Cwd:     "/tmp",
+				},
+			},
+		}
+		bridge := herdr.NewBridge(client, staticGitResolver{}, func(p string) (string, error) { return p, nil }, func() time.Time { return fixedNow })
+		panes, err := bridge.ListPanes(context.Background(), herdr.PaneFilter{}, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(panes).To(HaveLen(4))
+
+		Expect(panes[0].DisplayName).To(Equal("[C] worker-01"))
+		Expect(panes[0].AgentPane).To(BeTrue())
+		Expect(panes[0].HerdrSpace).To(Equal("space-a"))
+		Expect(panes[0].HerdrTab).To(Equal("tab-1"))
+
+		Expect(panes[1].DisplayName).To(Equal("shell"))
+		Expect(panes[1].AgentPane).To(BeTrue())
+
+		Expect(panes[2].DisplayName).To(Equal("[C] _worker-01"))
+		Expect(panes[2].AgentPane).To(BeTrue())
+
+		Expect(panes[3].DisplayName).To(Equal("plain"))
+		Expect(panes[3].AgentPane).To(BeFalse())
+		Expect(panes[3].HerdrSpace).To(BeEmpty())
+		Expect(panes[3].HerdrTab).To(BeEmpty())
+	})
+
+	It("executes exactly 1 ServerStatus + 1 GetTerminal + 0 ListTerminals in Bridge.GetPane", func() {
+		fixedNow := time.Date(2026, 12, 23, 2, 0, 0, 0, time.UTC)
+		client := &fakeHerdrClient{
+			running: true,
+			core:    herdr.CoreInfo{ID: "core_default", PID: 100, Version: "0.1.23"},
+			terminals: []herdr.RawTerminal{
+				{Address: "t3", Name: "worker", State: "live", Cwd: "/tmp"},
+			},
+		}
+		bridge := herdr.NewBridge(client, staticGitResolver{}, func(p string) (string, error) { return p, nil }, func() time.Time { return fixedNow })
+		parsed, err := herdr.ParsePaneID("core:default:t3")
+		Expect(err).NotTo(HaveOccurred())
+
+		pane, err := bridge.GetPane(context.Background(), parsed, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(pane.PaneID).To(Equal("core:default:t3"))
+		Expect(client.statusCalls).To(Equal(1))
+		Expect(client.getCalls).To(Equal(1))
+		Expect(client.listCalls).To(Equal(0))
+	})
+
+	It("does not poison CachedExecGitRefResolver cache on canceled context", func() {
+		repoDir, err := os.MkdirTemp("/tmp", "al-git-*")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(repoDir) })
+
+		cmd := exec.Command("git", "init", repoDir)
+		out, err := cmd.CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), string(out))
+
+		resolver := herdr.NewCachedExecGitRefResolver(nil, nil)
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		emptyInfo := resolver.ResolveGitWorkspace(canceledCtx, repoDir)
+		Expect(emptyInfo.Refs).To(BeEmpty())
+
+		liveInfo := resolver.ResolveGitWorkspace(context.Background(), repoDir)
+		Expect(liveInfo.Refs).To(HaveLen(2))
+		Expect(liveInfo.Refs[0]).To(HavePrefix("aq:git:repo:"))
+		Expect(liveInfo.Refs[1]).To(HavePrefix("aq:git:worktree:"))
 	})
 
 	It("routes hc 0.1.23+ newline-terminated text lines to hc send --force and control/navigation/single keys to hc keys", func() {
@@ -236,13 +635,16 @@ var _ = Describe("Canonical tui:/core: addressing, hc 0.1.23+ input/cwd reconcil
 		}
 		identityRealpath := func(p string) (string, error) { return p, nil }
 		bridge := herdr.NewBridge(client, gitRes, identityRealpath, func() time.Time { return fixedNow })
-		router := herdr.NewRuntimeRouter(nil, bridge)
+		router := herdr.NewRuntimeRouter(bridge)
 
-		sessions, err := router.ListSessions(context.Background(), "")
+		sessions, err := router.ListSessions(context.Background())
 		Expect(err).NotTo(HaveOccurred())
 		Expect(sessions).To(HaveLen(1))
 		Expect(sessions[0].SessionID).To(Equal("core:default"))
 		Expect(sessions[0].SessionName).To(Equal("default"))
+		Expect(sessions[0].State).To(Equal("running"))
+		Expect(sessions[0].IsDefault).To(BeTrue())
+		Expect(sessions[0].Deletable).To(BeFalse())
 		Expect(sessions[0].WorkspaceCount).To(Equal(2))
 		Expect(sessions[0].PaneCount).To(Equal(2))
 
@@ -252,7 +654,6 @@ var _ = Describe("Canonical tui:/core: addressing, hc 0.1.23+ input/cwd reconcil
 		Expect(workspaces[1].WorkspaceID).To(HavePrefix("core:default:ws_"))
 		Expect(workspaces[1].RepoRoot).To(Equal("/Users/example/src/project"))
 
-		// Both t1 (even outside Git) and t3 (using foreground.cwd) are bridged natively.
 		allPanes, err := router.ListPanes(context.Background(), herdr.PaneFilter{}, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(allPanes).To(HaveLen(2))
@@ -272,7 +673,6 @@ var _ = Describe("Canonical tui:/core: addressing, hc 0.1.23+ input/cwd reconcil
 			"aq:aquarium:epic:EPIC-005",
 		}))
 
-		// Both canonical core:default:t3 and legacy bare t3 resolve identically on read lookup (tether advisory check).
 		byCanon, err := router.GetPane(context.Background(), "core:default:t3", nil)
 		Expect(err).NotTo(HaveOccurred())
 		byBare, err := router.GetPane(context.Background(), "t3", nil)
@@ -280,10 +680,8 @@ var _ = Describe("Canonical tui:/core: addressing, hc 0.1.23+ input/cwd reconcil
 		Expect(byBare.PaneID).To(Equal("core:default:t3"))
 		Expect(byBare.PaneGeneration).To(Equal(byCanon.PaneGeneration))
 
-		// Unsupported CLI resize on core:* returns ErrTargetIncompatible.
 		Expect(router.ResizePane(context.Background(), "core:default:t3", 120, 40)).To(MatchError(herdr.ErrTargetIncompatible))
 
-		// Reading snapshot updates OSC 7501 state when escape sequences appear in scrollback.
 		snap, lines, err := router.ReadPaneSnapshot(context.Background(), "core:default:t3", 50, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(lines).To(HaveLen(2))

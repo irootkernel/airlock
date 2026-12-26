@@ -17,11 +17,11 @@ import (
 )
 
 var (
-	// ErrUnavailable indicates neither herdr-tui nor herdr-core runtime is reachable.
+	// ErrUnavailable indicates the herdr-core runtime is unreachable.
 	ErrUnavailable = errors.New("herdr runtime is unavailable")
-	// ErrPaneNotFound indicates the requested pane does not exist in live herdr sessions.
+	// ErrPaneNotFound indicates the requested pane does not exist in live herdr-core sessions.
 	ErrPaneNotFound = errors.New("pane not found")
-	// ErrSessionNotFound indicates the requested session does not exist in live herdr runtimes.
+	// ErrSessionNotFound indicates the requested session does not exist in local herdr-core sessions.
 	ErrSessionNotFound = errors.New("session not found")
 	// ErrWorkspaceNotFound indicates the requested workspace does not exist in the target session.
 	ErrWorkspaceNotFound = errors.New("workspace not found")
@@ -33,7 +33,7 @@ var (
 	ErrInvalidTarget = errors.New("invalid target or working directory")
 )
 
-// CoreInfo describes a running local herdr-core session from 'hc server status --json'.
+// CoreInfo describes a running local herdr-core session from socket probe or 'hc server status --json'.
 type CoreInfo struct {
 	ID      string `json:"id"`
 	PID     int    `json:"pid"`
@@ -81,25 +81,21 @@ func (t RawTerminal) EffectiveCwd() string {
 	return t.Cwd
 }
 
-// Client abstracts non-starting interactions with herdr-core (hc).
-// Implementations must never start, restart, stop, or kill herdr/hc sessions.
+// Client abstracts non-starting interactions with herdr-core (hc) sessions.
+// Implementations must never start, restart, stop, or kill herdr-core sessions during discovery/reads.
 type Client interface {
-	ServerStatus(ctx context.Context) (CoreInfo, error)
-	ListTerminals(ctx context.Context) ([]RawTerminal, error)
-	GetTerminal(ctx context.Context, address string) (RawTerminal, error)
-	ReadScrollback(ctx context.Context, address string, lines int) ([]string, error)
-	SendInput(ctx context.Context, address string, data []byte) error
-	ResizeTerminal(ctx context.Context, address string, cols, rows int) error
+	DiscoverSessions(ctx context.Context) ([]DiscoveredSession, error)
+	ServerStatus(ctx context.Context, sessionName string) (CoreInfo, error)
+	ListTerminals(ctx context.Context, sessionName string) ([]RawTerminal, error)
+	GetTerminal(ctx context.Context, sessionName, address string) (RawTerminal, error)
+	ReadScrollback(ctx context.Context, sessionName, address string, lines int) ([]string, error)
+	SendInput(ctx context.Context, sessionName, address string, data []byte) error
+	ResizeTerminal(ctx context.Context, sessionName, address string, cols, rows int) error
 }
 
 // BackgroundTerminalCreator is optionally implemented by herdr-core clients supporting 'hc run --bg --outlive-parent --no-parent'.
 type BackgroundTerminalCreator interface {
-	CreateTerminal(ctx context.Context, cwd, name string, command []string) (RawTerminal, error)
-}
-
-// SessionNameProvider is optionally implemented by herdr-core clients exposing the active HC_SESSION name.
-type SessionNameProvider interface {
-	SessionName() string
+	CreateTerminal(ctx context.Context, sessionName, cwd, name string, command []string) (RawTerminal, error)
 }
 
 // ComputeCorePaneGeneration derives a deterministic 64-bit generation token (>= 1, int64-positive)
@@ -123,21 +119,7 @@ func ComputePaneGeneration(coreID, address string, createdMs, programStartedMs i
 	return ComputeCorePaneGeneration(coreID, address, createdMs, programStartedMs)
 }
 
-// ComputeTUIPaneGeneration derives a deterministic 64-bit generation token (>= 1, int64-positive)
-// for a herdr-tui pane per uds-operations-and-osc7501.md §5.2.
-func ComputeTUIPaneGeneration(sessionName, localPaneID, agentSessionKey string) uint64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte("tui"))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(sessionName))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(localPaneID))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(agentSessionKey))
-	return (h.Sum64() & 0x7fffffffffffffff) | 1
-}
-
-// ExecClient invokes the local hc executable (or AIRLOCK_HC_BIN override) non-invasively with AQUARIUM_CONTEXT stripped.
+// ExecClient invokes the local hc executable (or AIRLOCK_HC_BIN override) non-invasively with scrubbed child env.
 type ExecClient struct {
 	Getenv   func(string) string
 	Environ  func() []string
@@ -161,18 +143,16 @@ func NewExecClient(getenv func(string) string, environ func() []string) *ExecCli
 	}
 }
 
-// SessionName returns the active HC_SESSION name when valid, defaulting to "default".
-func (c *ExecClient) SessionName() string {
-	if c.Getenv != nil {
-		if raw := strings.TrimSpace(c.Getenv("HC_SESSION")); IsValidSimpleSegment(raw) {
-			return raw
-		}
-	}
-	return "default"
+// DiscoverSessions performs strictly non-starting AF_UNIX session discovery without invoking hc.
+func (c *ExecClient) DiscoverSessions(ctx context.Context) ([]DiscoveredSession, error) {
+	return DiscoverSessions(ctx, c.Getenv)
 }
 
 func (c *ExecClient) resolveBinary() (string, error) {
-	bin := c.Getenv("AIRLOCK_HC_BIN")
+	bin := ""
+	if c.Getenv != nil {
+		bin = c.Getenv("AIRLOCK_HC_BIN")
+	}
 	if bin == "" {
 		bin = "hc"
 	}
@@ -187,7 +167,10 @@ func (c *ExecClient) resolveBinary() (string, error) {
 	return resolved, nil
 }
 
-func (c *ExecClient) runHC(ctx context.Context, args ...string) ([]byte, error) {
+func (c *ExecClient) runHC(ctx context.Context, sessionName string, args ...string) ([]byte, error) {
+	if !IsValidSessionName(sessionName) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionName)
+	}
 	// Hard safety guard: never permit destructive or server-starting hc invocations.
 	if len(args) > 0 {
 		switch args[0] {
@@ -213,7 +196,7 @@ func (c *ExecClient) runHC(ctx context.Context, args ...string) ([]byte, error) 
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, bin, args...)
-	cmd.Env = config.StripAquariumContextEnv(c.Environ())
+	cmd.Env = config.ScrubHerdrChildEnv(c.Environ(), sessionName)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -223,9 +206,28 @@ func (c *ExecClient) runHC(ctx context.Context, args ...string) ([]byte, error) 
 	return stdout.Bytes(), nil
 }
 
-// ServerStatus queries 'hc server status --json' without starting herdr-core.
-func (c *ExecClient) ServerStatus(ctx context.Context) (CoreInfo, error) {
-	out, err := c.runHC(ctx, "server", "status", "--json")
+// ServerStatus probes the session's AF_UNIX socket in-process first; falls back to
+// 'hc server status --json' only when the socket is unreachable and AIRLOCK_HC_BIN is set.
+func (c *ExecClient) ServerStatus(ctx context.Context, sessionName string) (CoreInfo, error) {
+	if !IsValidSessionName(sessionName) {
+		return CoreInfo{}, fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionName)
+	}
+	if stateDir, err := ResolveHerdrCoreStateDir(c.Getenv); err == nil {
+		if sockPath, sErr := SessionSocketPath(stateDir, sessionName); sErr == nil {
+			probe := ProbeSessionSocket(ctx, sockPath)
+			if probe.Reachable {
+				return CoreInfo{
+					ID:      probe.CoreID,
+					PID:     probe.PID,
+					Version: probe.Version,
+				}, nil
+			}
+		}
+	}
+	if c.Getenv == nil || c.Getenv("AIRLOCK_HC_BIN") == "" {
+		return CoreInfo{}, ErrUnavailable
+	}
+	out, err := c.runHC(ctx, sessionName, "server", "status", "--json")
 	if err != nil {
 		return CoreInfo{}, ErrUnavailable
 	}
@@ -237,14 +239,14 @@ func (c *ExecClient) ServerStatus(ctx context.Context) (CoreInfo, error) {
 		return CoreInfo{}, ErrUnavailable
 	}
 	if resp.Core.ID == "" {
-		resp.Core.ID = "core_default"
+		resp.Core.ID = "core_" + sessionName
 	}
 	return resp.Core, nil
 }
 
-// ListTerminals queries 'hc ls --json' and enriches live entries with 'hc get <addr> --json' when foreground metadata is omitted.
-func (c *ExecClient) ListTerminals(ctx context.Context) ([]RawTerminal, error) {
-	out, err := c.runHC(ctx, "ls", "--json")
+// ListTerminals queries 'hc ls --json' for sessionName and enriches live entries missing foreground metadata.
+func (c *ExecClient) ListTerminals(ctx context.Context, sessionName string) ([]RawTerminal, error) {
+	out, err := c.runHC(ctx, sessionName, "ls", "--json")
 	if err != nil {
 		return nil, ErrUnavailable
 	}
@@ -254,7 +256,7 @@ func (c *ExecClient) ListTerminals(ctx context.Context) ([]RawTerminal, error) {
 	}
 	for i := range list {
 		if list[i].Foreground == nil && (list[i].State == "" || list[i].State == "live") && ValidateLocalAddress(list[i].Address) == nil {
-			if detailOut, getErr := c.runHC(ctx, "get", list[i].Address, "--json"); getErr == nil {
+			if detailOut, getErr := c.runHC(ctx, sessionName, "get", list[i].Address, "--json"); getErr == nil {
 				var detailed RawTerminal
 				if json.Unmarshal(detailOut, &detailed) == nil && detailed.Foreground != nil {
 					list[i].Foreground = detailed.Foreground
@@ -265,16 +267,19 @@ func (c *ExecClient) ListTerminals(ctx context.Context) ([]RawTerminal, error) {
 	return list, nil
 }
 
-// GetTerminal queries 'hc get <address> --json'.
-func (c *ExecClient) GetTerminal(ctx context.Context, address string) (RawTerminal, error) {
+// GetTerminal queries 'hc get <address> --json' directly once without calling ServerStatus.
+func (c *ExecClient) GetTerminal(ctx context.Context, sessionName, address string) (RawTerminal, error) {
+	if !IsValidSessionName(sessionName) {
+		return RawTerminal{}, fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionName)
+	}
 	if err := ValidateLocalAddress(address); err != nil {
 		return RawTerminal{}, err
 	}
-	if _, err := c.ServerStatus(ctx); err != nil {
-		return RawTerminal{}, ErrUnavailable
-	}
-	out, err := c.runHC(ctx, "get", address, "--json")
+	out, err := c.runHC(ctx, sessionName, "get", address, "--json")
 	if err != nil {
+		if errors.Is(err, ErrUnavailable) {
+			return RawTerminal{}, ErrUnavailable
+		}
 		return RawTerminal{}, ErrPaneNotFound
 	}
 	var term RawTerminal
@@ -284,16 +289,22 @@ func (c *ExecClient) GetTerminal(ctx context.Context, address string) (RawTermin
 	return term, nil
 }
 
-// ReadScrollback queries 'hc read <address> --lines <N>'.
-func (c *ExecClient) ReadScrollback(ctx context.Context, address string, lines int) ([]string, error) {
+// ReadScrollback queries 'hc read <address> --lines <N>' for sessionName.
+func (c *ExecClient) ReadScrollback(ctx context.Context, sessionName, address string, lines int) ([]string, error) {
+	if !IsValidSessionName(sessionName) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionName)
+	}
 	if err := ValidateLocalAddress(address); err != nil {
 		return nil, err
 	}
 	if lines <= 0 {
 		lines = 200
 	}
-	out, err := c.runHC(ctx, "read", address, "--lines", strconv.Itoa(lines))
+	out, err := c.runHC(ctx, sessionName, "read", address, "--lines", strconv.Itoa(lines))
 	if err != nil {
+		if errors.Is(err, ErrUnavailable) {
+			return nil, ErrUnavailable
+		}
 		return nil, ErrPaneNotFound
 	}
 	text := strings.TrimSuffix(string(out), "\n")
@@ -312,7 +323,10 @@ func (c *ExecClient) ReadScrollback(ctx context.Context, address string, lines i
 
 // SendInput routes control/navigation/single keys through 'hc keys <addr> <keys...>' and
 // newline-submitted text lines through 'hc send --force <addr> <line>' (unblocking blocked dialogs on hc 0.1.23+).
-func (c *ExecClient) SendInput(ctx context.Context, address string, data []byte) error {
+func (c *ExecClient) SendInput(ctx context.Context, sessionName, address string, data []byte) error {
+	if !IsValidSessionName(sessionName) {
+		return fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionName)
+	}
 	if err := ValidateLocalAddress(address); err != nil {
 		return err
 	}
@@ -325,7 +339,7 @@ func (c *ExecClient) SendInput(ctx context.Context, address string, data []byte)
 			} else {
 				args = []string{"send", "--force", address, act.Line}
 			}
-			if _, err := c.runHC(ctx, args...); err != nil {
+			if _, err := c.runHC(ctx, sessionName, args...); err != nil {
 				return err
 			}
 			continue
@@ -334,7 +348,7 @@ func (c *ExecClient) SendInput(ctx context.Context, address string, data []byte)
 			args := make([]string, 0, 2+len(act.Keys))
 			args = append(args, "keys", address)
 			args = append(args, act.Keys...)
-			if _, err := c.runHC(ctx, args...); err != nil {
+			if _, err := c.runHC(ctx, sessionName, args...); err != nil {
 				return err
 			}
 		}
@@ -343,7 +357,10 @@ func (c *ExecClient) SendInput(ctx context.Context, address string, data []byte)
 }
 
 // ResizeTerminal returns ErrTargetIncompatible because hc 0.1.23+ ships no external CLI resize subcommand.
-func (c *ExecClient) ResizeTerminal(_ context.Context, address string, _, _ int) error {
+func (c *ExecClient) ResizeTerminal(_ context.Context, sessionName, address string, _, _ int) error {
+	if !IsValidSessionName(sessionName) {
+		return fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionName)
+	}
 	if err := ValidateLocalAddress(address); err != nil {
 		return err
 	}
@@ -351,8 +368,8 @@ func (c *ExecClient) ResizeTerminal(_ context.Context, address string, _, _ int)
 }
 
 // CreateTerminal spawns a detached herdr-core background terminal via 'hc run --json --bg --outlive-parent --no-parent'.
-func (c *ExecClient) CreateTerminal(ctx context.Context, cwd, name string, command []string) (RawTerminal, error) {
-	if _, err := c.ServerStatus(ctx); err != nil {
+func (c *ExecClient) CreateTerminal(ctx context.Context, sessionName, cwd, name string, command []string) (RawTerminal, error) {
+	if _, err := c.ServerStatus(ctx, sessionName); err != nil {
 		return RawTerminal{}, ErrUnavailable
 	}
 	args := []string{"run", "--json", "--bg", "--outlive-parent", "--no-parent", "--cwd", cwd}
@@ -363,7 +380,7 @@ func (c *ExecClient) CreateTerminal(ctx context.Context, cwd, name string, comma
 		args = append(args, "--")
 		args = append(args, command...)
 	}
-	out, err := c.runHC(ctx, args...)
+	out, err := c.runHC(ctx, sessionName, args...)
 	if err != nil {
 		return RawTerminal{}, err
 	}
@@ -372,7 +389,7 @@ func (c *ExecClient) CreateTerminal(ctx context.Context, cwd, name string, comma
 		if direct.CreatedMs != 0 {
 			return direct, nil
 		}
-		return c.GetTerminal(ctx, direct.Address)
+		return c.GetTerminal(ctx, sessionName, direct.Address)
 	}
 	var wrapped struct {
 		Address  string      `json:"address"`
@@ -383,10 +400,10 @@ func (c *ExecClient) CreateTerminal(ctx context.Context, cwd, name string, comma
 			if wrapped.Terminal.CreatedMs != 0 {
 				return wrapped.Terminal, nil
 			}
-			return c.GetTerminal(ctx, wrapped.Terminal.Address)
+			return c.GetTerminal(ctx, sessionName, wrapped.Terminal.Address)
 		}
 		if wrapped.Address != "" {
-			return c.GetTerminal(ctx, wrapped.Address)
+			return c.GetTerminal(ctx, sessionName, wrapped.Address)
 		}
 	}
 	return RawTerminal{}, errors.New("unable to decode created terminal address from hc run --json")
