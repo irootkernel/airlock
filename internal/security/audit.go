@@ -21,6 +21,8 @@ const (
 	AuditInputRelayed   = "input_relayed"
 	AuditResizeRelayed  = "resize_relayed"
 	AuditPaneCreated    = "pane_created"
+	AuditSessionCreated = "session_created"
+	AuditSessionDeleted = "session_deleted"
 )
 
 // AuditEntry represents a single redacted JSON line in <AIRLOCK_HOME>/logs/takeover-audit.jsonl.
@@ -37,6 +39,8 @@ type AuditEntry struct {
 	ByteCount      *int   `json:"byte_count,omitempty"`
 	Cols           *int   `json:"cols,omitempty"`
 	Rows           *int   `json:"rows,omitempty"`
+	Mode           string `json:"mode,omitempty"`
+	Forced         *bool  `json:"forced,omitempty"`
 }
 
 // AuditLogger appends redacted takeover lifecycle records to a 0600 JSONL file (or in-memory sink in unit tests).

@@ -8,10 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+
+	"airlock/internal/config"
 )
 
 const (
@@ -25,6 +29,10 @@ const (
 	OperationPaneTakeover = "pane.takeover"
 	// OperationPaneCreate is the closed operation identifier bound to user-authorized POST /api/v1/panes tokens.
 	OperationPaneCreate = "pane.create"
+	// OperationSessionCreate is the closed operation identifier bound to user-authorized POST /api/v1/sessions tokens.
+	OperationSessionCreate = "session.create"
+	// OperationSessionDelete is the closed operation identifier bound to user-authorized DELETE /api/v1/sessions/{session_id} tokens.
+	OperationSessionDelete = "session.delete"
 )
 
 var (
@@ -38,11 +46,26 @@ var (
 	ErrPaneGenerationMismatch = errors.New("pane_generation mismatch")
 	// ErrTakeoverLocked indicates another client session holds an active single-writer takeover lease (409 TAKEOVER_LOCKED).
 	ErrTakeoverLocked = errors.New("pane takeover locked by another active session")
+	// ErrDefaultSessionProtected indicates an attempt to delete the protected default herdr-core session (403 DEFAULT_SESSION_PROTECTED).
+	ErrDefaultSessionProtected = errors.New("default herdr-core session cannot be deleted")
+
+	// SessionNameRe matches valid dot-free herdr-core session names (max 28 chars, lowercase alphanumeric start).
+	SessionNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,27}$`)
 
 	tokenPrincipalRe     = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9_-]{16,128}$`)
 	tokenClientSessionRe = regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`)
 	tokenNonceRe         = regexp.MustCompile(`^[A-Za-z0-9_-]{16,128}$`)
 )
+
+// IsDefaultSessionIdentifier reports whether raw refers to the protected default herdr-core session.
+func IsDefaultSessionIdentifier(raw string) bool {
+	switch strings.TrimSpace(raw) {
+	case "default", "core:default", "default.sock", "core:default.sock":
+		return true
+	default:
+		return false
+	}
+}
 
 // StepupClaims represents the verified payload of an airlock.stepup/v1 takeover HMAC token.
 type StepupClaims struct {
@@ -76,6 +99,34 @@ type CreateStepupClaims struct {
 	Nonce           string   `json:"nonce"`
 }
 
+// SessionCreateStepupClaims represents the verified payload of an airlock.stepup/v1 session.create HMAC token.
+type SessionCreateStepupClaims struct {
+	V               int    `json:"v"`
+	Operation       string `json:"operation"`
+	SessionName     string `json:"session_name"`
+	PrincipalRef    string `json:"principal_ref"`
+	ClientSessionID string `json:"client_session_id"`
+	Origin          string `json:"origin"`
+	IssuedAt        int64  `json:"issued_at"`
+	ExpiresAt       int64  `json:"expires_at"`
+	Nonce           string `json:"nonce"`
+}
+
+// SessionDeleteStepupClaims represents the verified payload of an airlock.stepup/v1 session.delete HMAC token.
+type SessionDeleteStepupClaims struct {
+	V               int    `json:"v"`
+	Operation       string `json:"operation"`
+	SessionID       string `json:"session_id"`
+	Mode            string `json:"mode"`
+	Force           bool   `json:"force"`
+	PrincipalRef    string `json:"principal_ref"`
+	ClientSessionID string `json:"client_session_id"`
+	Origin          string `json:"origin"`
+	IssuedAt        int64  `json:"issued_at"`
+	ExpiresAt       int64  `json:"expires_at"`
+	Nonce           string `json:"nonce"`
+}
+
 type strictWireClaims struct {
 	V               *int    `json:"v"`
 	Operation       *string `json:"operation"`
@@ -106,6 +157,32 @@ type strictCreateWireClaims struct {
 	Nonce           *string   `json:"nonce"`
 }
 
+type strictSessionCreateWireClaims struct {
+	V               *int    `json:"v"`
+	Operation       *string `json:"operation"`
+	SessionName     *string `json:"session_name"`
+	PrincipalRef    *string `json:"principal_ref"`
+	ClientSessionID *string `json:"client_session_id"`
+	Origin          *string `json:"origin"`
+	IssuedAt        *int64  `json:"issued_at"`
+	ExpiresAt       *int64  `json:"expires_at"`
+	Nonce           *string `json:"nonce"`
+}
+
+type strictSessionDeleteWireClaims struct {
+	V               *int    `json:"v"`
+	Operation       *string `json:"operation"`
+	SessionID       *string `json:"session_id"`
+	Mode            *string `json:"mode"`
+	Force           *bool   `json:"force"`
+	PrincipalRef    *string `json:"principal_ref"`
+	ClientSessionID *string `json:"client_session_id"`
+	Origin          *string `json:"origin"`
+	IssuedAt        *int64  `json:"issued_at"`
+	ExpiresAt       *int64  `json:"expires_at"`
+	Nonce           *string `json:"nonce"`
+}
+
 // VerifyParams supplies request-context expectations against which a takeover stepup_token is verified.
 type VerifyParams struct {
 	Token                 string
@@ -125,6 +202,29 @@ type VerifyCreateParams struct {
 	ExpectedMode          string
 	ExpectedCwd           string
 	ExpectedCommand       []string
+	HeaderPrincipalRef    string
+	HeaderOrigin          string
+	RemoteTerminalEnabled bool
+	DeferNonceConsume     bool
+}
+
+// VerifySessionCreateParams supplies request-context expectations against which a session.create stepup_token is verified.
+type VerifySessionCreateParams struct {
+	Token                 string
+	ExpectedSessionName   string
+	ResolvedSocketPath    string
+	HeaderPrincipalRef    string
+	HeaderOrigin          string
+	RemoteTerminalEnabled bool
+	DeferNonceConsume     bool
+}
+
+// VerifySessionDeleteParams supplies request-context expectations against which a session.delete stepup_token is verified.
+type VerifySessionDeleteParams struct {
+	Token                 string
+	ExpectedSessionID     string
+	ExpectedMode          string
+	ExpectedForce         bool
 	HeaderPrincipalRef    string
 	HeaderOrigin          string
 	RemoteTerminalEnabled bool
@@ -220,16 +320,36 @@ func (v *Verifier) verifyCommonClaims(
 	}
 
 	nowUnix := v.clock.Now().Unix()
-	if issuedAt > nowUnix+MaxClockSkewSeconds {
+	if issuedAt <= 0 || issuedAt > math.MaxInt64-MaxClockSkewSeconds || issuedAt > nowUnix+MaxClockSkewSeconds {
 		return 0, ErrStepupRequired
 	}
-	if expiresAt <= issuedAt || (expiresAt-issuedAt) > MaxStepupTTLSeconds {
+	if expiresAt <= issuedAt || expiresAt-issuedAt > MaxStepupTTLSeconds {
 		return 0, ErrStepupRequired
 	}
 	if nowUnix >= expiresAt {
 		return 0, ErrStepupExpired
 	}
 	return nowUnix, nil
+}
+
+func decodeStrictTokenJSON(payloadJSON []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(payloadJSON))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return ErrStepupRequired
+	}
+	return nil
+}
+
+func isCanonicalCoreSessionID(raw string) bool {
+	if !strings.HasPrefix(raw, "core:") {
+		return false
+	}
+	return SessionNameRe.MatchString(strings.TrimPrefix(raw, "core:"))
 }
 
 // Verify checks signature authenticity, closed JSON schema, operation ("pane.takeover" or omitted),
@@ -240,10 +360,8 @@ func (v *Verifier) Verify(p VerifyParams) (StepupClaims, error) {
 		return StepupClaims{}, err
 	}
 
-	dec := json.NewDecoder(bytes.NewReader(payloadJSON))
-	dec.DisallowUnknownFields()
 	var wire strictWireClaims
-	if err := dec.Decode(&wire); err != nil || dec.More() {
+	if err := decodeStrictTokenJSON(payloadJSON, &wire); err != nil {
 		return StepupClaims{}, ErrStepupRequired
 	}
 	if wire.V == nil || wire.PaneID == nil || wire.PaneGeneration == nil ||
@@ -308,10 +426,8 @@ func (v *Verifier) VerifyCreate(p VerifyCreateParams) (CreateStepupClaims, error
 		return CreateStepupClaims{}, err
 	}
 
-	dec := json.NewDecoder(bytes.NewReader(payloadJSON))
-	dec.DisallowUnknownFields()
 	var wire strictCreateWireClaims
-	if err := dec.Decode(&wire); err != nil || dec.More() {
+	if err := decodeStrictTokenJSON(payloadJSON, &wire); err != nil {
 		return CreateStepupClaims{}, ErrStepupRequired
 	}
 	if wire.V == nil || wire.Operation == nil ||
@@ -383,6 +499,168 @@ func (v *Verifier) VerifyCreate(p VerifyCreateParams) (CreateStepupClaims, error
 	return claims, nil
 }
 
+// VerifySessionCreate checks session_name grammar, optional <= 103-byte socket path budget,
+// signature authenticity, closed JSON schema, operation == "session.create", exact 1:1 session_name binding,
+// <= 300s TTL + <= 5s skew bounds, and one-time in-memory nonce replay protection.
+func (v *Verifier) VerifySessionCreate(p VerifySessionCreateParams) (SessionCreateStepupClaims, error) {
+	if !SessionNameRe.MatchString(p.ExpectedSessionName) {
+		return SessionCreateStepupClaims{}, ErrStepupRequired
+	}
+	if p.ResolvedSocketPath != "" {
+		if err := config.ValidateSocketPathBudget(p.ResolvedSocketPath); err != nil {
+			return SessionCreateStepupClaims{}, err
+		}
+	}
+
+	payloadJSON, err := v.verifyEnvelopeAndMAC(p.Token)
+	if err != nil {
+		return SessionCreateStepupClaims{}, err
+	}
+
+	var wire strictSessionCreateWireClaims
+	if err := decodeStrictTokenJSON(payloadJSON, &wire); err != nil {
+		return SessionCreateStepupClaims{}, ErrStepupRequired
+	}
+	if wire.V == nil || wire.Operation == nil || wire.SessionName == nil ||
+		wire.PrincipalRef == nil || wire.ClientSessionID == nil ||
+		wire.Origin == nil || wire.IssuedAt == nil || wire.ExpiresAt == nil || wire.Nonce == nil {
+		return SessionCreateStepupClaims{}, ErrStepupRequired
+	}
+	if *wire.Operation != OperationSessionCreate {
+		return SessionCreateStepupClaims{}, ErrStepupRequired
+	}
+
+	claims := SessionCreateStepupClaims{
+		V:               *wire.V,
+		Operation:       *wire.Operation,
+		SessionName:     *wire.SessionName,
+		PrincipalRef:    *wire.PrincipalRef,
+		ClientSessionID: *wire.ClientSessionID,
+		Origin:          *wire.Origin,
+		IssuedAt:        *wire.IssuedAt,
+		ExpiresAt:       *wire.ExpiresAt,
+		Nonce:           *wire.Nonce,
+	}
+
+	if claims.SessionName != p.ExpectedSessionName {
+		return SessionCreateStepupClaims{}, ErrStepupRequired
+	}
+
+	nowUnix, err := v.verifyCommonClaims(
+		claims.V,
+		claims.PrincipalRef,
+		claims.ClientSessionID,
+		claims.Nonce,
+		claims.Origin,
+		claims.IssuedAt,
+		claims.ExpiresAt,
+		p.HeaderPrincipalRef,
+		p.HeaderOrigin,
+		p.RemoteTerminalEnabled,
+	)
+	if err != nil {
+		return SessionCreateStepupClaims{}, err
+	}
+
+	if p.DeferNonceConsume {
+		if v.isNonceConsumed(claims.Nonce, nowUnix) {
+			return SessionCreateStepupClaims{}, ErrStepupRequired
+		}
+		return claims, nil
+	}
+	if err := v.ConsumeNonce(claims.Nonce, claims.ExpiresAt); err != nil {
+		return SessionCreateStepupClaims{}, err
+	}
+	return claims, nil
+}
+
+// VerifySessionDelete unconditionally rejects the protected default herdr-core session before any token or nonce check,
+// then verifies signature authenticity, closed JSON schema, operation == "session.delete", valid mode ("park"|"purge"),
+// exact 1:1 (session_id, mode, force) binding, <= 300s TTL + <= 5s skew bounds, and one-time in-memory nonce consumption.
+func (v *Verifier) VerifySessionDelete(p VerifySessionDeleteParams) (SessionDeleteStepupClaims, error) {
+	if IsDefaultSessionIdentifier(p.ExpectedSessionID) {
+		return SessionDeleteStepupClaims{}, ErrDefaultSessionProtected
+	}
+	if !isCanonicalCoreSessionID(p.ExpectedSessionID) {
+		return SessionDeleteStepupClaims{}, ErrStepupRequired
+	}
+
+	payloadJSON, err := v.verifyEnvelopeAndMAC(p.Token)
+	if err != nil {
+		return SessionDeleteStepupClaims{}, err
+	}
+
+	var wire strictSessionDeleteWireClaims
+	if err := decodeStrictTokenJSON(payloadJSON, &wire); err != nil {
+		return SessionDeleteStepupClaims{}, ErrStepupRequired
+	}
+	if wire.V == nil || wire.Operation == nil ||
+		wire.SessionID == nil || wire.Mode == nil || wire.Force == nil ||
+		wire.PrincipalRef == nil || wire.ClientSessionID == nil ||
+		wire.Origin == nil || wire.IssuedAt == nil || wire.ExpiresAt == nil || wire.Nonce == nil {
+		return SessionDeleteStepupClaims{}, ErrStepupRequired
+	}
+	if IsDefaultSessionIdentifier(*wire.SessionID) {
+		return SessionDeleteStepupClaims{}, ErrDefaultSessionProtected
+	}
+	if !isCanonicalCoreSessionID(*wire.SessionID) {
+		return SessionDeleteStepupClaims{}, ErrStepupRequired
+	}
+	if *wire.Operation != OperationSessionDelete {
+		return SessionDeleteStepupClaims{}, ErrStepupRequired
+	}
+
+	claims := SessionDeleteStepupClaims{
+		V:               *wire.V,
+		Operation:       *wire.Operation,
+		SessionID:       *wire.SessionID,
+		Mode:            *wire.Mode,
+		Force:           *wire.Force,
+		PrincipalRef:    *wire.PrincipalRef,
+		ClientSessionID: *wire.ClientSessionID,
+		Origin:          *wire.Origin,
+		IssuedAt:        *wire.IssuedAt,
+		ExpiresAt:       *wire.ExpiresAt,
+		Nonce:           *wire.Nonce,
+	}
+
+	if claims.Mode != "park" && claims.Mode != "purge" {
+		return SessionDeleteStepupClaims{}, ErrStepupRequired
+	}
+	if claims.SessionID == "" || claims.SessionID != p.ExpectedSessionID ||
+		claims.Mode != p.ExpectedMode ||
+		claims.Force != p.ExpectedForce {
+		return SessionDeleteStepupClaims{}, ErrStepupRequired
+	}
+
+	nowUnix, err := v.verifyCommonClaims(
+		claims.V,
+		claims.PrincipalRef,
+		claims.ClientSessionID,
+		claims.Nonce,
+		claims.Origin,
+		claims.IssuedAt,
+		claims.ExpiresAt,
+		p.HeaderPrincipalRef,
+		p.HeaderOrigin,
+		p.RemoteTerminalEnabled,
+	)
+	if err != nil {
+		return SessionDeleteStepupClaims{}, err
+	}
+
+	if p.DeferNonceConsume {
+		if v.isNonceConsumed(claims.Nonce, nowUnix) {
+			return SessionDeleteStepupClaims{}, ErrStepupRequired
+		}
+		return claims, nil
+	}
+	if err := v.ConsumeNonce(claims.Nonce, claims.ExpiresAt); err != nil {
+		return SessionDeleteStepupClaims{}, err
+	}
+	return claims, nil
+}
+
 func (v *Verifier) isNonceConsumed(nonce string, nowUnix int64) bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -425,6 +703,16 @@ func SignCreateToken(key []byte, claims CreateStepupClaims) (string, error) {
 	if claims.Command == nil {
 		claims.Command = []string{}
 	}
+	return signPayloadJSON(key, claims)
+}
+
+// SignSessionCreateToken mints an airlock.stepup/v1 session.create token using a 32-byte stepup.key.
+func SignSessionCreateToken(key []byte, claims SessionCreateStepupClaims) (string, error) {
+	return signPayloadJSON(key, claims)
+}
+
+// SignSessionDeleteToken mints an airlock.stepup/v1 session.delete token using a 32-byte stepup.key.
+func SignSessionDeleteToken(key []byte, claims SessionDeleteStepupClaims) (string, error) {
 	return signPayloadJSON(key, claims)
 }
 

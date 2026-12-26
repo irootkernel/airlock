@@ -2,8 +2,11 @@ package security_test
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +16,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"airlock/internal/config"
 	"airlock/internal/security"
 )
 
@@ -64,6 +68,36 @@ var _ = Describe("stepup.key HMAC verification, single-writer lease arbitration,
 			IssuedAt:        t0.Unix(),
 			ExpiresAt:       t0.Unix() + 300,
 			Nonce:           "create_nonce_0123456789abcdef01",
+		}
+	}
+
+	validSessionCreateClaims := func(name string) security.SessionCreateStepupClaims {
+		return security.SessionCreateStepupClaims{
+			V:               1,
+			Operation:       security.OperationSessionCreate,
+			SessionName:     name,
+			PrincipalRef:    "gul-session:7f3c0d1e9a2b4c5d",
+			ClientSessionID: "cs_0193df987c204a91",
+			Origin:          "local",
+			IssuedAt:        t0.Unix(),
+			ExpiresAt:       t0.Unix() + 300,
+			Nonce:           "sess_create_nonce_0123456789ab",
+		}
+	}
+
+	validSessionDeleteClaims := func(sessionID, mode string, force bool) security.SessionDeleteStepupClaims {
+		return security.SessionDeleteStepupClaims{
+			V:               1,
+			Operation:       security.OperationSessionDelete,
+			SessionID:       sessionID,
+			Mode:            mode,
+			Force:           force,
+			PrincipalRef:    "gul-session:7f3c0d1e9a2b4c5d",
+			ClientSessionID: "cs_0193df987c204a91",
+			Origin:          "local",
+			IssuedAt:        t0.Unix(),
+			ExpiresAt:       t0.Unix() + 300,
+			Nonce:           "sess_delete_nonce_0123456789ab",
 		}
 	}
 
@@ -344,5 +378,343 @@ var _ = Describe("stepup.key HMAC verification, single-writer lease arbitration,
 			var parsed map[string]any
 			Expect(json.Unmarshal([]byte(line), &parsed)).To(Succeed())
 		}
+	})
+
+	It("enforces session.create grammar, socket path budget, one-time nonce consumption, defer mode, TTL/skew/remote guards, and cross-operation isolation", func() {
+		verifier, err := security.NewVerifier(key, clock)
+		Expect(err).NotTo(HaveOccurred())
+
+		maxName := strings.Repeat("a", 28)
+		createClaims := validSessionCreateClaims("ops_01-dev")
+		createTok, err := security.SignSessionCreateToken(key, createClaims)
+		Expect(err).NotTo(HaveOccurred())
+
+		takeoverTok, err := security.SignToken(key, validClaims())
+		Expect(err).NotTo(HaveOccurred())
+		paneCreateTok, err := security.SignCreateToken(key, validCreateClaims())
+		Expect(err).NotTo(HaveOccurred())
+
+		// Cross-operation replay rejected in both directions.
+		_, err = verifier.Verify(security.VerifyParams{Token: createTok, ExpectedPaneID: "core:default:t3", LivePaneGeneration: 77})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+		_, err = verifier.VerifyCreate(security.VerifyCreateParams{
+			Token:                createTok,
+			ExpectedSessionID:    "core:ops_01-dev",
+			ExpectedWorkspaceID:  "w1",
+			ExpectedTargetPaneID: "p1",
+			ExpectedMode:         "split-right",
+			ExpectedCwd:          "",
+			ExpectedCommand:      []string{},
+		})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+		_, err = verifier.VerifySessionCreate(security.VerifySessionCreateParams{Token: takeoverTok, ExpectedSessionName: "ops_01-dev"})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+		_, err = verifier.VerifySessionCreate(security.VerifySessionCreateParams{Token: paneCreateTok, ExpectedSessionName: "ops_01-dev"})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+
+		// Invalid session names rejected even when signed identically.
+		for _, badName := range []string{"", ".", "..", "a/b", "-lead", "Upper", "has.dot", strings.Repeat("a", 29)} {
+			badClaims := validSessionCreateClaims(badName)
+			badClaims.Nonce = "sess_create_bad_name_0123456789"
+			badTok, signErr := security.SignSessionCreateToken(key, badClaims)
+			Expect(signErr).NotTo(HaveOccurred())
+			_, err = verifier.VerifySessionCreate(security.VerifySessionCreateParams{
+				Token:               badTok,
+				ExpectedSessionName: badName,
+			})
+			Expect(err).To(MatchError(security.ErrStepupRequired), "expected rejection for %q", badName)
+		}
+
+		// Socket path > 103 bytes rejected with config.ErrSocketPathTooLong without consuming nonce.
+		overlongSock := "/" + strings.Repeat("x", config.MaxSocketPathBytes)
+		_, err = verifier.VerifySessionCreate(security.VerifySessionCreateParams{
+			Token:               createTok,
+			ExpectedSessionName: "ops_01-dev",
+			ResolvedSocketPath:  overlongSock,
+		})
+		Expect(err).To(MatchError(config.ErrSocketPathTooLong))
+
+		// Mismatched session_name fails closed without consuming nonce.
+		_, err = verifier.VerifySessionCreate(security.VerifySessionCreateParams{
+			Token:               createTok,
+			ExpectedSessionName: "other-session",
+		})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+
+		// DeferNonceConsume verifies without consuming until ConsumeNonce is explicitly invoked.
+		validSock := "/tmp/herdr-core/ops_01-dev/ops_01-dev.sock"
+		mgr := security.NewLeaseManager(verifier, clock, security.NewMemoryAuditLogger(), nil)
+		defer func() { _ = mgr.Close() }()
+
+		got, err := mgr.VerifySessionCreate(security.VerifySessionCreateParams{
+			Token:               createTok,
+			ExpectedSessionName: "ops_01-dev",
+			ResolvedSocketPath:  validSock,
+			HeaderPrincipalRef:  createClaims.PrincipalRef,
+			HeaderOrigin:        "local",
+			DeferNonceConsume:   true,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.SessionName).To(Equal("ops_01-dev"))
+
+		// Still unconsumed after deferred verify.
+		_, err = mgr.VerifySessionCreate(security.VerifySessionCreateParams{
+			Token:               createTok,
+			ExpectedSessionName: "ops_01-dev",
+			DeferNonceConsume:   true,
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		// Consume once; immediate replay must fail under both deferred and immediate modes.
+		Expect(mgr.ConsumeNonce(got.Nonce, got.ExpiresAt)).To(Succeed())
+		_, err = mgr.VerifySessionCreate(security.VerifySessionCreateParams{
+			Token:               createTok,
+			ExpectedSessionName: "ops_01-dev",
+			DeferNonceConsume:   true,
+		})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+		_, err = mgr.VerifySessionCreate(security.VerifySessionCreateParams{
+			Token:               createTok,
+			ExpectedSessionName: "ops_01-dev",
+		})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+
+		// 28-char boundary name passes immediate verify and consumes its nonce once.
+		maxClaims := validSessionCreateClaims(maxName)
+		maxClaims.Nonce = "sess_create_max_nonce_01234567"
+		maxTok, err := security.SignSessionCreateToken(key, maxClaims)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = verifier.VerifySessionCreate(security.VerifySessionCreateParams{Token: maxTok, ExpectedSessionName: maxName})
+		Expect(err).NotTo(HaveOccurred())
+		_, err = verifier.VerifySessionCreate(security.VerifySessionCreateParams{Token: maxTok, ExpectedSessionName: maxName})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+
+		// Properly signed unknown JSON field and trailing garbage tokens must be rejected by strict JSON decoding.
+		signRawPayload := func(raw string) string {
+			b64 := base64.RawURLEncoding.EncodeToString([]byte(raw))
+			mac := hmac.New(sha256.New, key)
+			_, _ = mac.Write([]byte("airlock.stepup/v1."))
+			_, _ = mac.Write([]byte(b64))
+			return "v1." + b64 + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+		}
+		extraJSON := `{"v":1,"operation":"session.create","session_name":"ops","principal_ref":"gul-session:7f3c0d1e9a2b4c5d","client_session_id":"cs_0193df987c204a91","origin":"local","issued_at":1798000000,"expires_at":1798000300,"nonce":"sess_create_extra_0123456789ab","extra":true}`
+		_, err = verifier.VerifySessionCreate(security.VerifySessionCreateParams{Token: signRawPayload(extraJSON), ExpectedSessionName: "ops"})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+
+		trailingJSON := `{"v":1,"operation":"session.create","session_name":"ops","principal_ref":"gul-session:7f3c0d1e9a2b4c5d","client_session_id":"cs_0193df987c204a91","origin":"local","issued_at":1798000000,"expires_at":1798000300,"nonce":"sess_create_trail_0123456789ab"}}`
+		_, err = verifier.VerifySessionCreate(security.VerifySessionCreateParams{Token: signRawPayload(trailingJSON), ExpectedSessionName: "ops"})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+
+		// Signed MinInt64 issued_at must not bypass 300s TTL ceiling via int64 subtraction overflow.
+		overflowClaims := validSessionCreateClaims("ovf-sess")
+		overflowClaims.Nonce = "sess_create_ovf_0123456789abcd"
+		overflowClaims.IssuedAt = math.MinInt64
+		overflowClaims.ExpiresAt = t0.Unix() + 3600
+		overflowTok, _ := security.SignSessionCreateToken(key, overflowClaims)
+		_, err = verifier.VerifySessionCreate(security.VerifySessionCreateParams{Token: overflowTok, ExpectedSessionName: "ovf-sess"})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+
+		// Skew > 5s, TTL > 300s, remote origin disabled, and expired token.
+		skewed := validSessionCreateClaims("skew-sess")
+		skewed.Nonce = "sess_create_skew_0123456789abc"
+		skewed.IssuedAt = t0.Unix() + 6
+		skewed.ExpiresAt = skewed.IssuedAt + 60
+		skewTok, _ := security.SignSessionCreateToken(key, skewed)
+		_, err = verifier.VerifySessionCreate(security.VerifySessionCreateParams{Token: skewTok, ExpectedSessionName: "skew-sess"})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+
+		longTTL := validSessionCreateClaims("long-sess")
+		longTTL.Nonce = "sess_create_long_0123456789abc"
+		longTTL.ExpiresAt = t0.Unix() + 301
+		longTok, _ := security.SignSessionCreateToken(key, longTTL)
+		_, err = verifier.VerifySessionCreate(security.VerifySessionCreateParams{Token: longTok, ExpectedSessionName: "long-sess"})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+
+		remoteClaims := validSessionCreateClaims("rem-sess")
+		remoteClaims.Nonce = "sess_create_rem_0123456789abcd"
+		remoteClaims.Origin = "remote"
+		remoteTok, _ := security.SignSessionCreateToken(key, remoteClaims)
+		_, err = verifier.VerifySessionCreate(security.VerifySessionCreateParams{Token: remoteTok, ExpectedSessionName: "rem-sess", RemoteTerminalEnabled: false})
+		Expect(err).To(MatchError(security.ErrRemoteTerminalDisabled))
+		_, err = verifier.VerifySessionCreate(security.VerifySessionCreateParams{Token: remoteTok, ExpectedSessionName: "rem-sess", RemoteTerminalEnabled: true})
+		Expect(err).NotTo(HaveOccurred())
+
+		expClaims := validSessionCreateClaims("exp-sess")
+		expClaims.Nonce = "sess_create_exp_0123456789abcd"
+		expTok, _ := security.SignSessionCreateToken(key, expClaims)
+		clock.Advance(300 * time.Second)
+		_, err = verifier.VerifySessionCreate(security.VerifySessionCreateParams{Token: expTok, ExpectedSessionName: "exp-sess"})
+		Expect(err).To(MatchError(security.ErrStepupExpired))
+	})
+
+	It("unconditionally protects default session identifiers, validates session.delete bindings and replay, and redacts session audit logs", func() {
+		verifier, err := security.NewVerifier(key, clock)
+		Expect(err).NotTo(HaveOccurred())
+
+		// Unconditional ErrDefaultSessionProtected regardless of empty/invalid/valid token or force: true.
+		for _, protectedID := range []string{"default", "core:default", "default.sock", "core:default.sock", " core:default "} {
+			Expect(security.IsDefaultSessionIdentifier(protectedID)).To(BeTrue())
+			signedDefTok, signErr := security.SignSessionDeleteToken(key, validSessionDeleteClaims(protectedID, "purge", true))
+			Expect(signErr).NotTo(HaveOccurred())
+
+			for _, tok := range []string{"", "not-a-valid-token", signedDefTok} {
+				_, err = verifier.VerifySessionDelete(security.VerifySessionDeleteParams{
+					Token:             tok,
+					ExpectedSessionID: protectedID,
+					ExpectedMode:      "purge",
+					ExpectedForce:     true,
+				})
+				Expect(err).To(MatchError(security.ErrDefaultSessionProtected))
+			}
+		}
+
+		// Token claiming default session_id is rejected with ErrDefaultSessionProtected even when expected ID is non-default.
+		defaultClaimsTok, err := security.SignSessionDeleteToken(key, validSessionDeleteClaims("core:default", "park", true))
+		Expect(err).NotTo(HaveOccurred())
+		_, err = verifier.VerifySessionDelete(security.VerifySessionDeleteParams{
+			Token:             defaultClaimsTok,
+			ExpectedSessionID: "core:ops",
+			ExpectedMode:      "park",
+			ExpectedForce:     true,
+		})
+		Expect(err).To(MatchError(security.ErrDefaultSessionProtected))
+
+		// Non-canonical session_id formats must be rejected on session.delete even when signed identically.
+		for _, badSessID := range []string{"ops", "core:bad.name", "core:-bad", "tui:ops", "core:" + strings.Repeat("a", 29)} {
+			badDelTok, signErr := security.SignSessionDeleteToken(key, validSessionDeleteClaims(badSessID, "park", false))
+			Expect(signErr).NotTo(HaveOccurred())
+			_, err = verifier.VerifySessionDelete(security.VerifySessionDeleteParams{
+				Token:             badDelTok,
+				ExpectedSessionID: badSessID,
+				ExpectedMode:      "park",
+				ExpectedForce:     false,
+			})
+			Expect(err).To(MatchError(security.ErrStepupRequired), "expected rejection for %q", badSessID)
+		}
+
+		// Valid park (force: false) and purge (force: true) tokens + binding checks.
+		parkClaims := validSessionDeleteClaims("core:ops", "park", false)
+		parkTok, err := security.SignSessionDeleteToken(key, parkClaims)
+		Expect(err).NotTo(HaveOccurred())
+
+		// Cross-operation replay rejection.
+		_, err = verifier.Verify(security.VerifyParams{Token: parkTok, ExpectedPaneID: "core:ops:t1", LivePaneGeneration: 1})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+		_, err = verifier.VerifyCreate(security.VerifyCreateParams{
+			Token:                parkTok,
+			ExpectedSessionID:    "core:ops",
+			ExpectedWorkspaceID:  "w1",
+			ExpectedTargetPaneID: "p1",
+			ExpectedMode:         "split-right",
+			ExpectedCwd:          "",
+			ExpectedCommand:      []string{},
+		})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+		_, err = verifier.VerifySessionCreate(security.VerifySessionCreateParams{Token: parkTok, ExpectedSessionName: "ops"})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+
+		createTok, _ := security.SignSessionCreateToken(key, validSessionCreateClaims("ops"))
+		takeoverTok, _ := security.SignToken(key, validClaims())
+		paneCreateTok, _ := security.SignCreateToken(key, validCreateClaims())
+		for _, wrongOpTok := range []string{createTok, takeoverTok, paneCreateTok} {
+			_, err = verifier.VerifySessionDelete(security.VerifySessionDeleteParams{
+				Token:             wrongOpTok,
+				ExpectedSessionID: "core:ops",
+				ExpectedMode:      "park",
+				ExpectedForce:     false,
+			})
+			Expect(err).To(MatchError(security.ErrStepupRequired))
+		}
+
+		// Mismatched session_id, mode, or force rejected without consuming nonce.
+		_, err = verifier.VerifySessionDelete(security.VerifySessionDeleteParams{Token: parkTok, ExpectedSessionID: "core:other", ExpectedMode: "park", ExpectedForce: false})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+		_, err = verifier.VerifySessionDelete(security.VerifySessionDeleteParams{Token: parkTok, ExpectedSessionID: "core:ops", ExpectedMode: "purge", ExpectedForce: false})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+		_, err = verifier.VerifySessionDelete(security.VerifySessionDeleteParams{Token: parkTok, ExpectedSessionID: "core:ops", ExpectedMode: "park", ExpectedForce: true})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+
+		// Invalid mode rejected even if expected mode matches.
+		badModeClaims := validSessionDeleteClaims("core:ops", "drop", false)
+		badModeClaims.Nonce = "sess_delete_badmode_0123456789"
+		badModeTok, _ := security.SignSessionDeleteToken(key, badModeClaims)
+		_, err = verifier.VerifySessionDelete(security.VerifySessionDeleteParams{Token: badModeTok, ExpectedSessionID: "core:ops", ExpectedMode: "drop", ExpectedForce: false})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+
+		// Exact park match succeeds once, then replay rejected.
+		gotPark, err := verifier.VerifySessionDelete(security.VerifySessionDeleteParams{
+			Token:              parkTok,
+			ExpectedSessionID:  "core:ops",
+			ExpectedMode:       "park",
+			ExpectedForce:      false,
+			HeaderPrincipalRef: parkClaims.PrincipalRef,
+			HeaderOrigin:       "local",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gotPark.Mode).To(Equal("park"))
+		Expect(gotPark.Force).To(BeFalse())
+		_, err = verifier.VerifySessionDelete(security.VerifySessionDeleteParams{Token: parkTok, ExpectedSessionID: "core:ops", ExpectedMode: "park", ExpectedForce: false})
+		Expect(err).To(MatchError(security.ErrStepupRequired))
+
+		// Valid purge (force: true) token via LeaseManager.
+		tmpDir := GinkgoT().TempDir()
+		auditPath := filepath.Join(tmpDir, "logs", "takeover-audit.jsonl")
+		audit := security.NewFileAuditLogger(auditPath)
+		mgr := security.NewLeaseManager(verifier, clock, audit, nil)
+		defer func() { _ = mgr.Close() }()
+
+		purgeClaims := validSessionDeleteClaims("core:ops", "purge", true)
+		purgeClaims.Nonce = "sess_delete_purge_0123456789ab"
+		purgeTok, err := security.SignSessionDeleteToken(key, purgeClaims)
+		Expect(err).NotTo(HaveOccurred())
+
+		gotPurge, err := mgr.VerifySessionDelete(security.VerifySessionDeleteParams{
+			Token:             purgeTok,
+			ExpectedSessionID: "core:ops",
+			ExpectedMode:      "purge",
+			ExpectedForce:     true,
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(gotPurge.Mode).To(Equal("purge"))
+		Expect(gotPurge.Force).To(BeTrue())
+
+		// Redacted session_created and session_deleted audit entries (zero token/key leaks, exact mode/forced).
+		Expect(mgr.RecordSessionCreated("core:ops", gotPurge.PrincipalRef, gotPurge.Origin)).To(Succeed())
+		Expect(mgr.RecordSessionDeleted("core:ops", "park", false, gotPark.PrincipalRef, gotPark.Origin)).To(Succeed())
+		Expect(mgr.RecordSessionDeleted("core:ops", "purge", true, gotPurge.PrincipalRef, gotPurge.Origin)).To(Succeed())
+
+		auditSt, err := os.Lstat(auditPath)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(auditSt.Mode().Perm()).To(Equal(os.FileMode(0o600)))
+
+		rawAudit, err := os.ReadFile(auditPath)
+		Expect(err).NotTo(HaveOccurred())
+		auditText := string(rawAudit)
+		Expect(auditText).NotTo(ContainSubstring(parkTok))
+		Expect(auditText).NotTo(ContainSubstring(purgeTok))
+		Expect(auditText).NotTo(ContainSubstring("stepup"))
+		Expect(auditText).NotTo(ContainSubstring(string(key)))
+
+		lines := strings.Split(strings.TrimSpace(auditText), "\n")
+		Expect(lines).To(HaveLen(3))
+
+		var created, deletedPark, deletedPurge map[string]any
+		Expect(json.Unmarshal([]byte(lines[0]), &created)).To(Succeed())
+		Expect(created["event"]).To(Equal(security.AuditSessionCreated))
+		Expect(created["session_id"]).To(Equal("core:ops"))
+		Expect(created["principal_ref"]).To(Equal(gotPurge.PrincipalRef))
+		Expect(created["origin"]).To(Equal("local"))
+
+		Expect(json.Unmarshal([]byte(lines[1]), &deletedPark)).To(Succeed())
+		Expect(deletedPark["event"]).To(Equal(security.AuditSessionDeleted))
+		Expect(deletedPark["session_id"]).To(Equal("core:ops"))
+		Expect(deletedPark["mode"]).To(Equal("park"))
+		Expect(deletedPark["forced"]).To(Equal(false))
+
+		Expect(json.Unmarshal([]byte(lines[2]), &deletedPurge)).To(Succeed())
+		Expect(deletedPurge["event"]).To(Equal(security.AuditSessionDeleted))
+		Expect(deletedPurge["session_id"]).To(Equal("core:ops"))
+		Expect(deletedPurge["mode"]).To(Equal("purge"))
+		Expect(deletedPurge["forced"]).To(Equal(true))
 	})
 })

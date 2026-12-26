@@ -418,6 +418,21 @@ func (m *LeaseManager) ConsumeCreateNonce(nonce string, expiresAt int64) error {
 	return m.verifier.ConsumeNonce(nonce, expiresAt)
 }
 
+// ConsumeNonce atomically consumes a one-time step-up token nonce right before executing the operation.
+func (m *LeaseManager) ConsumeNonce(nonce string, expiresAt int64) error {
+	return m.verifier.ConsumeNonce(nonce, expiresAt)
+}
+
+// VerifySessionCreate validates a session.create stepup_token against the expected session_name and socket path budget.
+func (m *LeaseManager) VerifySessionCreate(p VerifySessionCreateParams) (SessionCreateStepupClaims, error) {
+	return m.verifier.VerifySessionCreate(p)
+}
+
+// VerifySessionDelete validates a session.delete stepup_token against the expected (session_id, mode, force) tuple.
+func (m *LeaseManager) VerifySessionDelete(p VerifySessionDeleteParams) (SessionDeleteStepupClaims, error) {
+	return m.verifier.VerifySessionDelete(p)
+}
+
 // RecordPaneCreated appends a redacted pane_created audit entry without command arguments, cwd, or stepup_token.
 func (m *LeaseManager) RecordPaneCreated(paneID string, paneGeneration uint64, sessionID, principalRef, origin string) error {
 	return m.audit.Append(AuditEntry{
@@ -428,6 +443,31 @@ func (m *LeaseManager) RecordPaneCreated(paneID string, paneGeneration uint64, s
 		SessionID:      sessionID,
 		PrincipalRef:   principalRef,
 		Origin:         origin,
+	})
+}
+
+// RecordSessionCreated appends a redacted session_created audit entry without stepup_token or stepup.key material.
+func (m *LeaseManager) RecordSessionCreated(sessionID, principalRef, origin string) error {
+	return m.audit.Append(AuditEntry{
+		TS:           m.clock.Now().UTC().Format(time.RFC3339),
+		Event:        AuditSessionCreated,
+		SessionID:    sessionID,
+		PrincipalRef: principalRef,
+		Origin:       origin,
+	})
+}
+
+// RecordSessionDeleted appends a redacted session_deleted audit entry with mode and forced fields.
+func (m *LeaseManager) RecordSessionDeleted(sessionID, mode string, forced bool, principalRef, origin string) error {
+	f := forced
+	return m.audit.Append(AuditEntry{
+		TS:           m.clock.Now().UTC().Format(time.RFC3339),
+		Event:        AuditSessionDeleted,
+		SessionID:    sessionID,
+		Mode:         mode,
+		Forced:       &f,
+		PrincipalRef: principalRef,
+		Origin:       origin,
 	})
 }
 
