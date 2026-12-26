@@ -31,7 +31,31 @@ var (
 	ErrInvalidPaneID = errors.New("invalid pane_id")
 	// ErrInvalidTarget indicates a malformed or mismatched session/workspace/pane creation anchor (400 INVALID_REQUEST).
 	ErrInvalidTarget = errors.New("invalid target or working directory")
+	// ErrSessionAlreadyRunning indicates the target herdr-core session is already running (409 SESSION_ALREADY_RUNNING).
+	ErrSessionAlreadyRunning = errors.New("herdr-core session is already running")
+	// ErrSessionStopped indicates the target herdr-core session is stopped (409 SESSION_STOPPED).
+	ErrSessionStopped = errors.New("herdr-core session is stopped")
+	// ErrSessionNotEmpty indicates the target herdr-core session still has live panes (409 SESSION_NOT_EMPTY).
+	ErrSessionNotEmpty = errors.New("herdr-core session still has live panes")
+	// ErrDefaultSessionProtected indicates an attempt to delete the protected default herdr-core session (403 DEFAULT_SESSION_PROTECTED).
+	ErrDefaultSessionProtected = errors.New("default herdr-core session cannot be deleted")
 )
+
+// SessionNotEmptyError reports the live pane count preventing a non-forced session.delete.
+type SessionNotEmptyError struct {
+	SessionID string
+	LivePanes int
+}
+
+// Error formats a message containing live_panes for caller and API error reporting.
+func (e *SessionNotEmptyError) Error() string {
+	return fmt.Sprintf("herdr-core session %s still has live_panes=%d", e.SessionID, e.LivePanes)
+}
+
+// Unwrap returns ErrSessionNotEmpty.
+func (e *SessionNotEmptyError) Unwrap() error {
+	return ErrSessionNotEmpty
+}
 
 // CoreInfo describes a running local herdr-core session from socket probe or 'hc server status --json'.
 type CoreInfo struct {
@@ -96,6 +120,13 @@ type Client interface {
 // BackgroundTerminalCreator is optionally implemented by herdr-core clients supporting 'hc run --bg --outlive-parent --no-parent'.
 type BackgroundTerminalCreator interface {
 	CreateTerminal(ctx context.Context, sessionName, cwd, name string, command []string) (RawTerminal, error)
+}
+
+// SessionLifecycleClient is optionally implemented by herdr-core clients supporting
+// stepup-verified 'hc server start --json' and non-default 'hc server stop --json'.
+type SessionLifecycleClient interface {
+	StartSession(ctx context.Context, sessionName string) error
+	StopSession(ctx context.Context, sessionName string) error
 }
 
 // ComputeCorePaneGeneration derives a deterministic 64-bit generation token (>= 1, int64-positive)
@@ -204,6 +235,70 @@ func (c *ExecClient) runHC(ctx context.Context, sessionName string, args ...stri
 		return stdout.Bytes(), fmt.Errorf("hc %s failed: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.Bytes(), nil
+}
+
+func isDefaultSessionInput(raw string) bool {
+	switch strings.TrimSpace(raw) {
+	case "default", "core:default", "default.sock", "core:default.sock":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *ExecClient) runHCLifecycle(ctx context.Context, sessionName, subcmd string) ([]byte, error) {
+	if subcmd != "start" && subcmd != "stop" {
+		return nil, errors.New("forbidden invasive hc server lifecycle command blocked by airlock safety guard")
+	}
+	if subcmd == "stop" && isDefaultSessionInput(sessionName) {
+		return nil, ErrDefaultSessionProtected
+	}
+	if !IsValidSessionName(sessionName) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionName)
+	}
+
+	bin, err := c.resolveBinary()
+	if err != nil {
+		return nil, err
+	}
+
+	timeout := c.Timeout
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, bin, "server", subcmd, "--json")
+	cmd.Env = config.ScrubHerdrChildEnv(c.Environ(), sessionName)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return stdout.Bytes(), fmt.Errorf("hc server %s --json failed: %w (%s)", subcmd, err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+// StartSession starts a validated herdr-core session daemon via 'hc server start --json' with scrubbed child env.
+func (c *ExecClient) StartSession(ctx context.Context, sessionName string) error {
+	if !IsValidSessionName(sessionName) {
+		return fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionName)
+	}
+	_, err := c.runHCLifecycle(ctx, sessionName, "start")
+	return err
+}
+
+// StopSession stops a non-default herdr-core session daemon via 'hc server stop --json' with scrubbed child env.
+func (c *ExecClient) StopSession(ctx context.Context, sessionName string) error {
+	if isDefaultSessionInput(sessionName) {
+		return ErrDefaultSessionProtected
+	}
+	if !IsValidSessionName(sessionName) {
+		return fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionName)
+	}
+	_, err := c.runHCLifecycle(ctx, sessionName, "stop")
+	return err
 }
 
 // ServerStatus probes the session's AF_UNIX socket in-process first; falls back to

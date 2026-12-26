@@ -30,10 +30,34 @@ type CreatePaneParams struct {
 	BeforeSpawn  func() error
 }
 
+// CreateSessionParams specifies options for user-authorized POST /api/v1/sessions (session.create).
+type CreateSessionParams struct {
+	SessionName  string
+	BeforeMutate func() error
+}
+
+// DeleteSessionParams specifies options for user-authorized DELETE /api/v1/sessions/{session_id} (session.delete).
+type DeleteSessionParams struct {
+	SessionName  string
+	Mode         string
+	Force        bool
+	BeforeMutate func() error
+}
+
+// DeleteSessionResult summarizes the outcome of a session.delete operation.
+type DeleteSessionResult struct {
+	SessionID string `json:"session_id"`
+	Mode      string `json:"mode"`
+	Forced    bool   `json:"forced"`
+	Deleted   bool   `json:"deleted"`
+}
+
 // RuntimeBackend abstracts the non-destructive herdr-core runtime adapter.
 type RuntimeBackend interface {
 	RuntimeName() string
 	ListSessions(ctx context.Context) ([]SessionSummary, error)
+	CreateSession(ctx context.Context, params CreateSessionParams) (SessionSummary, error)
+	DeleteSession(ctx context.Context, params DeleteSessionParams) (DeleteSessionResult, error)
 	ListWorkspaces(ctx context.Context, sessionID string) ([]WorkspaceSummary, error)
 	ListPanes(ctx context.Context, filter PaneFilter, leaseLookup LeaseLookupFunc) ([]PaneSummary, error)
 	GetPane(ctx context.Context, parsed ParsedPaneID, leaseLookup LeaseLookupFunc) (PaneSummary, error)
@@ -64,6 +88,31 @@ func (r *RuntimeRouter) ListSessions(ctx context.Context) ([]SessionSummary, err
 		return nil, ErrUnavailable
 	}
 	return r.Core.ListSessions(ctx)
+}
+
+// CreateSession routes POST /api/v1/sessions to the herdr-core backend.
+func (r *RuntimeRouter) CreateSession(ctx context.Context, params CreateSessionParams) (SessionSummary, error) {
+	if r == nil || r.Core == nil {
+		return SessionSummary{}, ErrUnavailable
+	}
+	if !IsValidSessionName(params.SessionName) {
+		return SessionSummary{}, ErrInvalidSessionID
+	}
+	return r.Core.CreateSession(ctx, params)
+}
+
+// DeleteSession routes DELETE /api/v1/sessions/{session_id} to the herdr-core backend.
+func (r *RuntimeRouter) DeleteSession(ctx context.Context, params DeleteSessionParams) (DeleteSessionResult, error) {
+	if isDefaultSessionInput(params.SessionName) {
+		return DeleteSessionResult{}, ErrDefaultSessionProtected
+	}
+	if r == nil || r.Core == nil {
+		return DeleteSessionResult{}, ErrUnavailable
+	}
+	if !IsValidSessionName(params.SessionName) {
+		return DeleteSessionResult{}, ErrInvalidSessionID
+	}
+	return r.Core.DeleteSession(ctx, params)
 }
 
 // ListWorkspaces enumerates workspaces across running herdr-core sessions matching filter.

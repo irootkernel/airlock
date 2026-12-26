@@ -687,4 +687,55 @@ var _ = Describe("Single-runtime herdr-core addressing, AF_UNIX discovery, input
 		Expect(lines).To(HaveLen(2))
 		Expect(snap.OSC7501.State).To(Equal("done"))
 	})
+
+	It("protects default session in ExecClient.StopSession and enforces Bridge CreateSession/DeleteSession guards", func() {
+		ec := herdr.NewExecClient(func(string) string { return "" }, func() []string { return nil })
+		for _, def := range []string{"default", "core:default", "default.sock", "core:default.sock"} {
+			Expect(ec.StopSession(context.Background(), def)).To(MatchError(herdr.ErrDefaultSessionProtected))
+		}
+
+		xdgBase, err := os.MkdirTemp("/tmp", "al-brg-*")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(xdgBase) })
+
+		stateDir := filepath.Join(xdgBase, "herdr-core")
+		Expect(os.MkdirAll(stateDir, 0o700)).To(Succeed())
+
+		getenv := func(k string) string {
+			if k == "XDG_STATE_HOME" {
+				return xdgBase
+			}
+			return ""
+		}
+
+		// CreateSession rejects already-running socket before invoking StartSession.
+		alphaSock := filepath.Join(stateDir, "alpha", "alpha.sock")
+		stopAlpha := startMockHCSocket(alphaSock, "core_alpha", 4242, "0.1.23", 1, 0)
+		DeferCleanup(stopAlpha)
+
+		bridge := herdr.NewBridge(&fakeHerdrClient{running: false}, staticGitResolver{}, func(p string) (string, error) { return p, nil }, time.Now)
+		bridge.Getenv = getenv
+
+		_, err = bridge.CreateSession(context.Background(), herdr.CreateSessionParams{SessionName: "alpha"})
+		Expect(err).To(MatchError(herdr.ErrSessionAlreadyRunning))
+
+		// DeleteSession unconditionally protects default.
+		_, err = bridge.DeleteSession(context.Background(), herdr.DeleteSessionParams{SessionName: "default", Mode: "purge", Force: true})
+		Expect(err).To(MatchError(herdr.ErrDefaultSessionProtected))
+
+		// DeleteSession rejects non-empty running session when Force == false.
+		_, err = bridge.DeleteSession(context.Background(), herdr.DeleteSessionParams{SessionName: "alpha", Mode: "park", Force: false})
+		Expect(err).To(MatchError(herdr.ErrSessionNotEmpty))
+		Expect(err.Error()).To(ContainSubstring("live_panes=1"))
+
+		// Stopped session purge deletes only the target directory.
+		betaDir := filepath.Join(stateDir, "beta")
+		Expect(os.MkdirAll(betaDir, 0o700)).To(Succeed())
+		res, err := bridge.DeleteSession(context.Background(), herdr.DeleteSessionParams{SessionName: "beta", Mode: "purge", Force: false})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(res.SessionID).To(Equal("core:beta"))
+		Expect(res.Deleted).To(BeTrue())
+		_, statErr := os.Stat(betaDir)
+		Expect(os.IsNotExist(statErr)).To(BeTrue())
+	})
 })

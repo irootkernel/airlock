@@ -92,7 +92,7 @@ func FormatContract(version string) string {
 	b.WriteString(`"config":{"supported":true}`)
 	b.WriteString(`},"paired_skills":[{"name":"use-airlock","relative_source_dir":"skills/use-airlock","tree_digest":`)
 	b.WriteString(QuoteJSON(UseAirlockTreeDigest))
-	b.WriteString(`}],"capabilities":["terminal-bridge/v1","osc-7501-relay/v1","context-refs/v1"],`)
+	b.WriteString(`}],"capabilities":["terminal-bridge/v1","herdr-core-sessions/v1","osc-7501-relay/v1","context-refs/v1"],`)
 	b.WriteString(`"schemas":["tide.contract/v1","tide.doctor/v1","tide.error/v1","airlock.envelope/v1","aquarium.describe/v1","aquarium.operation-manifest/v1"]}`)
 	b.WriteByte('\n')
 	return b.String()

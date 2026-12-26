@@ -190,6 +190,9 @@ func TestContractAndErrorSchemas(t *testing.T) {
 	if contract["schema"] != "tide.contract/v1" || contract["tide_version"] != "1.0" {
 		t.Fatalf("unexpected contract header: %#v", contract)
 	}
+	if !strings.Contains(rawContract, `"herdr-core-sessions/v1"`) {
+		t.Fatalf("expected herdr-core-sessions/v1 capability in contract: %s", rawContract)
+	}
 	surfaces, ok := contract["surfaces"].(map[string]any)
 	if !ok || len(surfaces) != 6 {
 		t.Fatalf("expected exactly 6 surfaces, got %#v", contract["surfaces"])

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 // SecurityTakeoverAdapter bridges internal/security.LeaseManager to internal/uds.Server.
 type SecurityTakeoverAdapter struct {
 	Manager *security.LeaseManager
+	Getenv  func(string) string
 }
 
 // LookupState translates security.TakeoverSnapshot into herdr.TakeoverState.
@@ -330,6 +332,164 @@ func (a *SecurityTakeoverAdapter) HandleCreate(
 	}, nil
 }
 
+// HandleSessionCreate executes POST /api/v1/sessions (session.create) enforcing 1:1 HMAC binding,
+// <= 103-byte socket path budget validation, one-time nonce consumption, and redacted session_created audit logging.
+func (a *SecurityTakeoverAdapter) HandleSessionCreate(
+	_ context.Context,
+	headers RequestHeaders,
+	body []byte,
+	remoteEnabled bool,
+	createFn func(herdr.CreateSessionParams) (herdr.SessionSummary, error),
+) (any, *APIError) {
+	var req struct {
+		SessionName *string `json:"session_name"`
+		StepupToken *string `json:"stepup_token"`
+	}
+	if err := decodeStrictJSON(body, &req); err != nil {
+		return nil, invalidReq("invalid session.create JSON payload")
+	}
+	if req.SessionName == nil || !herdr.IsValidSessionName(*req.SessionName) {
+		return nil, invalidReq("invalid session_name")
+	}
+	if req.StepupToken == nil || *req.StepupToken == "" {
+		return nil, mapSecurityError(security.ErrStepupRequired)
+	}
+
+	getenv := a.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	stateDir, sdErr := herdr.ResolveHerdrCoreStateDir(getenv)
+	if sdErr != nil {
+		return nil, invalidReq(sdErr.Error())
+	}
+	sockPath, spErr := herdr.SessionSocketPath(stateDir, *req.SessionName)
+	if spErr != nil {
+		return nil, invalidReq(spErr.Error())
+	}
+
+	claims, err := a.Manager.VerifySessionCreate(security.VerifySessionCreateParams{
+		Token:                 *req.StepupToken,
+		ExpectedSessionName:   *req.SessionName,
+		ResolvedSocketPath:    sockPath,
+		HeaderPrincipalRef:    headers.PrincipalRef,
+		HeaderOrigin:          headers.Origin,
+		RemoteTerminalEnabled: remoteEnabled,
+		DeferNonceConsume:     true,
+	})
+	if err != nil {
+		return nil, mapSecurityError(err)
+	}
+
+	created, createErr := createFn(herdr.CreateSessionParams{
+		SessionName: *req.SessionName,
+		BeforeMutate: func() error {
+			return a.Manager.ConsumeNonce(claims.Nonce, claims.ExpiresAt)
+		},
+	})
+	if createErr != nil {
+		return nil, mapHerdrError(createErr)
+	}
+
+	if auditErr := a.Manager.RecordSessionCreated(created.SessionID, claims.PrincipalRef, claims.Origin); auditErr != nil {
+		_, _ = os.Stderr.WriteString("airlock: session_created audit write failed: " + auditErr.Error() + "\n")
+		return nil, &APIError{
+			HTTPStatus: http.StatusInternalServerError,
+			Code:       "AUDIT_WRITE_FAILED",
+			Message:    "session created, but audit log write failed",
+			Retryable:  false,
+		}
+	}
+	return map[string]any{
+		"session": created,
+	}, nil
+}
+
+// HandleSessionDelete executes DELETE /api/v1/sessions/{session_id} (session.delete), unconditionally rejecting
+// default sessions before any body, token, probe, or filesystem access, then enforcing 1:1 HMAC binding and nonce consumption.
+func (a *SecurityTakeoverAdapter) HandleSessionDelete(
+	_ context.Context,
+	rawSessionID string,
+	headers RequestHeaders,
+	body []byte,
+	remoteEnabled bool,
+	deleteFn func(herdr.DeleteSessionParams) (herdr.DeleteSessionResult, error),
+) (any, *APIError) {
+	if security.IsDefaultSessionIdentifier(rawSessionID) {
+		return nil, mapSecurityError(security.ErrDefaultSessionProtected)
+	}
+	sessName, canonID, normErr := herdr.NormalizeSessionID(rawSessionID)
+	if normErr != nil {
+		return nil, invalidReq("invalid session_id")
+	}
+	if security.IsDefaultSessionIdentifier(sessName) || security.IsDefaultSessionIdentifier(canonID) {
+		return nil, mapSecurityError(security.ErrDefaultSessionProtected)
+	}
+
+	var req struct {
+		Mode        string  `json:"mode"`
+		Force       bool    `json:"force"`
+		StepupToken *string `json:"stepup_token"`
+	}
+	if len(bytes.TrimSpace(body)) > 0 {
+		if err := decodeStrictJSON(body, &req); err != nil {
+			return nil, invalidReq("invalid session.delete JSON payload")
+		}
+	}
+	mode := req.Mode
+	if mode == "" {
+		mode = "purge"
+	}
+	if mode != "park" && mode != "purge" {
+		return nil, invalidReq("mode must be 'park' or 'purge'")
+	}
+	if req.StepupToken == nil || *req.StepupToken == "" {
+		return nil, mapSecurityError(security.ErrStepupRequired)
+	}
+
+	claims, err := a.Manager.VerifySessionDelete(security.VerifySessionDeleteParams{
+		Token:                 *req.StepupToken,
+		ExpectedSessionID:     canonID,
+		ExpectedMode:          mode,
+		ExpectedForce:         req.Force,
+		HeaderPrincipalRef:    headers.PrincipalRef,
+		HeaderOrigin:          headers.Origin,
+		RemoteTerminalEnabled: remoteEnabled,
+		DeferNonceConsume:     true,
+	})
+	if err != nil {
+		return nil, mapSecurityError(err)
+	}
+
+	res, delErr := deleteFn(herdr.DeleteSessionParams{
+		SessionName: sessName,
+		Mode:        mode,
+		Force:       req.Force,
+		BeforeMutate: func() error {
+			return a.Manager.ConsumeNonce(claims.Nonce, claims.ExpiresAt)
+		},
+	})
+	if delErr != nil {
+		return nil, mapHerdrError(delErr)
+	}
+
+	if auditErr := a.Manager.RecordSessionDeleted(res.SessionID, res.Mode, res.Forced, claims.PrincipalRef, claims.Origin); auditErr != nil {
+		_, _ = os.Stderr.WriteString("airlock: session_deleted audit write failed: " + auditErr.Error() + "\n")
+		return nil, &APIError{
+			HTTPStatus: http.StatusInternalServerError,
+			Code:       "AUDIT_WRITE_FAILED",
+			Message:    "session deleted, but audit log write failed",
+			Retryable:  false,
+		}
+	}
+	return map[string]any{
+		"session_id": res.SessionID,
+		"mode":       res.Mode,
+		"forced":     res.Forced,
+		"deleted":    res.Deleted,
+	}, nil
+}
+
 func hasControlChars(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] < 0x20 || s[i] == 0x7f {
@@ -355,7 +515,8 @@ func decodeStrictJSON(raw []byte, dst any) error {
 	if err := dec.Decode(dst); err != nil {
 		return err
 	}
-	if dec.More() {
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
 		return errors.New("trailing JSON data")
 	}
 	return nil
@@ -363,6 +524,13 @@ func decodeStrictJSON(raw []byte, dst any) error {
 
 func mapSecurityError(err error) *APIError {
 	switch {
+	case errors.Is(err, security.ErrDefaultSessionProtected):
+		return &APIError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       "DEFAULT_SESSION_PROTECTED",
+			Message:    "default herdr-core session cannot be deleted",
+			Retryable:  false,
+		}
 	case errors.Is(err, security.ErrPaneGenerationMismatch):
 		return &APIError{
 			HTTPStatus: http.StatusConflict,
@@ -460,7 +628,7 @@ func NewDaemonRouterHandlerBuilder(
 			Paths:         paths,
 			InitialConfig: cfg,
 			Router:        rt,
-			Takeover:      &SecurityTakeoverAdapter{Manager: manager},
+			Takeover:      &SecurityTakeoverAdapter{Manager: manager, Getenv: getenv},
 			WatchHub:      hub,
 			Now:           clock.Now,
 		})

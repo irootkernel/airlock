@@ -1,11 +1,13 @@
 package uds_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -28,6 +30,35 @@ type recordingHerdrClient struct {
 	resizes     [][2]int
 	resizeError error
 	createdRuns int
+	startFn     func(sessionName string) error
+	stopFn      func(sessionName string) error
+	startCalls  []string
+	stopCalls   []string
+}
+
+func (r *recordingHerdrClient) StartSession(_ context.Context, sessionName string) error {
+	r.mu.Lock()
+	r.startCalls = append(r.startCalls, sessionName)
+	fn := r.startFn
+	r.mu.Unlock()
+	if fn != nil {
+		return fn(sessionName)
+	}
+	return nil
+}
+
+func (r *recordingHerdrClient) StopSession(_ context.Context, sessionName string) error {
+	if sessionName == "default" {
+		return herdr.ErrDefaultSessionProtected
+	}
+	r.mu.Lock()
+	r.stopCalls = append(r.stopCalls, sessionName)
+	fn := r.stopFn
+	r.mu.Unlock()
+	if fn != nil {
+		return fn(sessionName)
+	}
+	return nil
 }
 
 func (r *recordingHerdrClient) SendInput(_ context.Context, _, _ string, data []byte) error {
@@ -409,5 +440,328 @@ var _ = Describe("UDS Step-Up HMAC takeover, workspaces.list, filtered panes.lis
 		Expect(string(auditRaw)).To(ContainSubstring(`"event":"pane_created"`))
 		Expect(string(auditRaw)).NotTo(ContainSubstring("secret-arg"))
 		Expect(string(auditRaw)).NotTo(ContainSubstring(validWorkTok))
+	})
+
+	It("enforces session.create/session.delete HMAC rules, default protection, live-pane safety, park/purge, stopped pane.create 409, and closed 4-field envelope", func() {
+		t0 := time.Unix(1798000000, 0).UTC()
+		clock := security.NewManualClock(t0)
+		key := bytes.Repeat([]byte{0x7c}, security.StepupKeySize)
+
+		tmpBase, err := os.MkdirTemp("/tmp", "al-sl-*")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(tmpBase) })
+
+		xdgDir := filepath.Join(tmpBase, "xdg")
+		stateDir := filepath.Join(xdgDir, "herdr-core")
+		Expect(os.MkdirAll(stateDir, 0o700)).To(Succeed())
+
+		getenv := func(k string) string {
+			switch k {
+			case "AIRLOCK_HOME":
+				return filepath.Join(tmpBase, "home")
+			case "XDG_STATE_HOME":
+				return xdgDir
+			default:
+				return ""
+			}
+		}
+
+		mockStops := map[string]func(){}
+		liveCount := map[string]int{}
+		startMockSock := func(name string, live int) {
+			sockPath := filepath.Join(stateDir, name, name+".sock")
+			Expect(os.MkdirAll(filepath.Dir(sockPath), 0o700)).To(Succeed())
+			ln, lErr := net.Listen("unix", sockPath)
+			Expect(lErr).NotTo(HaveOccurred())
+			liveCount[name] = live
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for {
+					c, aErr := ln.Accept()
+					if aErr != nil {
+						return
+					}
+					go func(conn net.Conn) {
+						defer func() { _ = conn.Close() }()
+						sc := bufio.NewScanner(conn)
+						for sc.Scan() {
+							var req struct {
+								ID     int    `json:"id"`
+								Method string `json:"method"`
+							}
+							if json.Unmarshal(sc.Bytes(), &req) != nil {
+								return
+							}
+							var resp map[string]any
+							switch req.Method {
+							case "hello":
+								resp = map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"generation": 1, "version": "0.1.23"}}
+							case "server.status":
+								resp = map[string]any{
+									"jsonrpc": "2.0",
+									"id":      req.ID,
+									"result": map[string]any{
+										"core":     map[string]any{"id": "core_" + name, "version": "0.1.23"},
+										"pid":      4001,
+										"version":  "0.1.23",
+										"live":     liveCount[name],
+										"finished": 0,
+									},
+								}
+							default:
+								return
+							}
+							raw, _ := json.Marshal(resp)
+							_, _ = conn.Write(append(raw, '\n'))
+						}
+					}(c)
+				}
+			}()
+			mockStops[name] = func() {
+				_ = ln.Close()
+				<-done
+				_ = os.Remove(sockPath)
+			}
+		}
+		DeferCleanup(func() {
+			for _, fn := range mockStops {
+				fn()
+			}
+		})
+
+		hcClient := &recordingHerdrClient{
+			memHerdrClient: memHerdrClient{
+				running: true,
+				sessions: map[string]herdr.CoreInfo{
+					"default": {ID: "core_default", PID: 555, Version: "0.1.23"},
+				},
+				terminals: map[string][]herdr.RawTerminal{
+					"default": {
+						{Address: "t1", Name: "shell", State: "live", CreatedMs: 1798000000000, ProgramStartedMs: 1798000000100, Cwd: tmpBase},
+					},
+				},
+			},
+		}
+		hcClient.startFn = func(name string) error {
+			startMockSock(name, 0)
+			hcClient.mu.Lock()
+			hcClient.sessions[name] = herdr.CoreInfo{ID: "core_" + name, PID: 4001, Version: "0.1.23"}
+			hcClient.mu.Unlock()
+			return nil
+		}
+		hcClient.stopFn = func(name string) error {
+			if fn, ok := mockStops[name]; ok {
+				fn()
+				delete(mockStops, name)
+			}
+			hcClient.mu.Lock()
+			delete(hcClient.sessions, name)
+			hcClient.mu.Unlock()
+			return nil
+		}
+
+		bridge := herdr.NewBridge(hcClient, emptyGitResolver{}, func(p string) (string, error) { return p, nil }, clock.Now)
+		bridge.Getenv = getenv
+		router := herdr.NewRuntimeRouter(bridge)
+
+		paths, err := config.ResolvePaths(getenv)
+		Expect(err).NotTo(HaveOccurred())
+
+		builder := uds.NewDaemonRouterHandlerBuilder("0.1.0", getenv, nil, clock, router, nil)
+		handler, closer, err := builder(paths, "550e8400-e29b-41d4-a716-446655440000", key, config.DefaultConfig())
+		Expect(err).NotTo(HaveOccurred())
+		defer func() { _ = closer.Close() }()
+
+		// 1. GET /api/v1/panes/{pane_id} preserves strict closed 4-field airlock.envelope/v1.
+		recPane := httptest.NewRecorder()
+		handler.ServeHTTP(recPane, httptest.NewRequest(http.MethodGet, "http://localhost/api/v1/panes/core:default:t1", nil))
+		Expect(recPane.Code).To(Equal(http.StatusOK))
+		var top map[string]any
+		Expect(json.Unmarshal(recPane.Body.Bytes(), &top)).To(Succeed())
+		Expect(top).To(HaveLen(4))
+		Expect(top).To(HaveKey("schema"))
+		Expect(top).To(HaveKey("ok"))
+		Expect(top).To(HaveKey("data"))
+		Expect(top).To(HaveKey("request_id"))
+		Expect(top["schema"]).To(Equal("airlock.envelope/v1"))
+
+		// 2. Unconditional 403 DEFAULT_SESSION_PROTECTED on default / core:default / default.sock / core:default.sock (no token, remote origin, & force: true).
+		for _, target := range []string{"default", "core:default", "default.sock", "core:default.sock"} {
+			recDef := httptest.NewRecorder()
+			reqDef := httptest.NewRequest(http.MethodDelete, "http://localhost/api/v1/sessions/"+target, strings.NewReader(`{"mode":"purge","force":true}`))
+			reqDef.Header.Set("Aquarium-Origin", "remote")
+			handler.ServeHTTP(recDef, reqDef)
+			Expect(recDef.Code).To(Equal(http.StatusForbidden), "target=%s body=%s", target, recDef.Body.String())
+			Expect(recDef.Body.String()).To(ContainSubstring(`"DEFAULT_SESSION_PROTECTED"`))
+		}
+		Expect(hcClient.stopCalls).To(BeEmpty())
+
+		// 3. POST /api/v1/sessions (session.create) succeeds for "ops".
+		createTok, err := security.SignSessionCreateToken(key, security.SessionCreateStepupClaims{
+			V:               1,
+			Operation:       security.OperationSessionCreate,
+			SessionName:     "ops",
+			PrincipalRef:    "gul-session:7f3c0d1e9a2b4c5d",
+			ClientSessionID: "cs_0193df987c204a91",
+			Origin:          "local",
+			IssuedAt:        t0.Unix(),
+			ExpiresAt:       t0.Unix() + 300,
+			Nonce:           "nonce_sess_create_0123456789ab",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		recCreate := httptest.NewRecorder()
+		handler.ServeHTTP(recCreate, httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/sessions",
+			strings.NewReader(fmt.Sprintf(`{"session_name":"ops","stepup_token":%q}`, createTok))))
+		Expect(recCreate.Code).To(Equal(http.StatusOK), recCreate.Body.String())
+		Expect(recCreate.Body.String()).To(ContainSubstring(`"session_id":"core:ops"`))
+		Expect(recCreate.Body.String()).To(ContainSubstring(`"state":"running"`))
+
+		// 4. Duplicate create returns 409 SESSION_ALREADY_RUNNING without consuming the new nonce.
+		dupTok, err := security.SignSessionCreateToken(key, security.SessionCreateStepupClaims{
+			V:               1,
+			Operation:       security.OperationSessionCreate,
+			SessionName:     "ops",
+			PrincipalRef:    "gul-session:7f3c0d1e9a2b4c5d",
+			ClientSessionID: "cs_0193df987c204a91",
+			Origin:          "local",
+			IssuedAt:        t0.Unix(),
+			ExpiresAt:       t0.Unix() + 300,
+			Nonce:           "nonce_sess_dup_0123456789abcd",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		recDup := httptest.NewRecorder()
+		handler.ServeHTTP(recDup, httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/sessions",
+			strings.NewReader(fmt.Sprintf(`{"session_name":"ops","stepup_token":%q}`, dupTok))))
+		Expect(recDup.Code).To(Equal(http.StatusConflict), recDup.Body.String())
+		Expect(recDup.Body.String()).To(ContainSubstring(`"SESSION_ALREADY_RUNNING"`))
+		Expect(hcClient.startCalls).To(HaveLen(1))
+
+		// 5. Replayed createTok fails with 403 STEPUP_REQUIRED after stopping ops.
+		parkTok, err := security.SignSessionDeleteToken(key, security.SessionDeleteStepupClaims{
+			V:               1,
+			Operation:       security.OperationSessionDelete,
+			SessionID:       "core:ops",
+			Mode:            "park",
+			Force:           false,
+			PrincipalRef:    "gul-session:7f3c0d1e9a2b4c5d",
+			ClientSessionID: "cs_0193df987c204a91",
+			Origin:          "local",
+			IssuedAt:        t0.Unix(),
+			ExpiresAt:       t0.Unix() + 300,
+			Nonce:           "nonce_sess_park_0123456789abc",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		recPark := httptest.NewRecorder()
+		handler.ServeHTTP(recPark, httptest.NewRequest(http.MethodDelete, "http://localhost/api/v1/sessions/core:ops",
+			strings.NewReader(fmt.Sprintf(`{"mode":"park","force":false,"stepup_token":%q}`, parkTok))))
+		Expect(recPark.Code).To(Equal(http.StatusOK), recPark.Body.String())
+		Expect(recPark.Body.String()).To(ContainSubstring(`"mode":"park"`))
+		_, statErr := os.Stat(filepath.Join(stateDir, "ops"))
+		Expect(statErr).NotTo(HaveOccurred())
+
+		recReplay := httptest.NewRecorder()
+		handler.ServeHTTP(recReplay, httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/sessions",
+			strings.NewReader(fmt.Sprintf(`{"session_name":"ops","stepup_token":%q}`, createTok))))
+		Expect(recReplay.Code).To(Equal(http.StatusForbidden))
+		Expect(recReplay.Body.String()).To(ContainSubstring(`"STEPUP_REQUIRED"`))
+
+		// 6. Restarting ops with the previously-unconsumed dupTok succeeds!
+		recRestart := httptest.NewRecorder()
+		handler.ServeHTTP(recRestart, httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/sessions",
+			strings.NewReader(fmt.Sprintf(`{"session_name":"ops","stepup_token":%q}`, dupTok))))
+		Expect(recRestart.Code).To(Equal(http.StatusOK), recRestart.Body.String())
+
+		// 7. Live pane safety: non-forced delete rejects with 409 SESSION_NOT_EMPTY reporting live_panes.
+		liveCount["ops"] = 2
+		hcClient.mu.Lock()
+		hcClient.terminals["ops"] = []herdr.RawTerminal{
+			{Address: "t1", Name: "w1", State: "live", Cwd: tmpBase},
+			{Address: "t2", Name: "w2", State: "live", Cwd: tmpBase},
+		}
+		hcClient.mu.Unlock()
+		notEmptyTok, err := security.SignSessionDeleteToken(key, security.SessionDeleteStepupClaims{
+			V:               1,
+			Operation:       security.OperationSessionDelete,
+			SessionID:       "core:ops",
+			Mode:            "purge",
+			Force:           false,
+			PrincipalRef:    "gul-session:7f3c0d1e9a2b4c5d",
+			ClientSessionID: "cs_0193df987c204a91",
+			Origin:          "local",
+			IssuedAt:        t0.Unix(),
+			ExpiresAt:       t0.Unix() + 300,
+			Nonce:           "nonce_sess_notempty_012345678",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		recNotEmpty := httptest.NewRecorder()
+		handler.ServeHTTP(recNotEmpty, httptest.NewRequest(http.MethodDelete, "http://localhost/api/v1/sessions/core:ops",
+			strings.NewReader(fmt.Sprintf(`{"mode":"purge","force":false,"stepup_token":%q}`, notEmptyTok))))
+		Expect(recNotEmpty.Code).To(Equal(http.StatusConflict), recNotEmpty.Body.String())
+		Expect(recNotEmpty.Body.String()).To(ContainSubstring(`"SESSION_NOT_EMPTY"`))
+		Expect(recNotEmpty.Body.String()).To(ContainSubstring(`live_panes=2`))
+
+		// 8. Forced purge removes the session directory cleanly.
+		purgeTok, err := security.SignSessionDeleteToken(key, security.SessionDeleteStepupClaims{
+			V:               1,
+			Operation:       security.OperationSessionDelete,
+			SessionID:       "core:ops",
+			Mode:            "purge",
+			Force:           true,
+			PrincipalRef:    "gul-session:7f3c0d1e9a2b4c5d",
+			ClientSessionID: "cs_0193df987c204a91",
+			Origin:          "local",
+			IssuedAt:        t0.Unix(),
+			ExpiresAt:       t0.Unix() + 300,
+			Nonce:           "nonce_sess_purge_0123456789ab",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		recPurge := httptest.NewRecorder()
+		handler.ServeHTTP(recPurge, httptest.NewRequest(http.MethodDelete, "http://localhost/api/v1/sessions/ops",
+			strings.NewReader(fmt.Sprintf(`{"mode":"purge","force":true,"stepup_token":%q}`, purgeTok))))
+		Expect(recPurge.Code).To(Equal(http.StatusOK), recPurge.Body.String())
+		Expect(recPurge.Body.String()).To(ContainSubstring(`"deleted":true`))
+		_, statErr = os.Stat(filepath.Join(stateDir, "ops"))
+		Expect(os.IsNotExist(statErr)).To(BeTrue())
+
+		// 9. pane.create on a stopped session returns 409 SESSION_STOPPED.
+		hcClient.mu.Lock()
+		hcClient.running = false
+		hcClient.sessions = map[string]herdr.CoreInfo{}
+		hcClient.mu.Unlock()
+		stoppedCreateTok, err := security.SignCreateToken(key, security.CreateStepupClaims{
+			V:               1,
+			Operation:       security.OperationPaneCreate,
+			SessionID:       "core:default",
+			WorkspaceID:     "",
+			TargetPaneID:    "core:default:t1",
+			Mode:            "background",
+			Cwd:             "",
+			Command:         []string{},
+			PrincipalRef:    "gul-session:7f3c0d1e9a2b4c5d",
+			ClientSessionID: "cs_0193df987c204a91",
+			Origin:          "local",
+			IssuedAt:        t0.Unix(),
+			ExpiresAt:       t0.Unix() + 300,
+			Nonce:           "nonce_pane_stopped_0123456789",
+		})
+		Expect(err).NotTo(HaveOccurred())
+		recStopped := httptest.NewRecorder()
+		handler.ServeHTTP(recStopped, httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/panes",
+			strings.NewReader(fmt.Sprintf(`{"session_id":"core:default","target_pane_id":"core:default:t1","stepup_token":%q}`, stoppedCreateTok))))
+		Expect(recStopped.Code).To(Equal(http.StatusConflict), recStopped.Body.String())
+		Expect(recStopped.Body.String()).To(ContainSubstring(`"SESSION_STOPPED"`))
+
+		// 10. Redacted audit entries for session_created and session_deleted contain zero token leakage.
+		auditRaw, err := os.ReadFile(paths.AuditLogPath)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(auditRaw)).To(ContainSubstring(`"event":"session_created"`))
+		Expect(string(auditRaw)).To(ContainSubstring(`"event":"session_deleted"`))
+		Expect(string(auditRaw)).To(ContainSubstring(`"mode":"park"`))
+		Expect(string(auditRaw)).To(ContainSubstring(`"mode":"purge"`))
+		Expect(string(auditRaw)).To(ContainSubstring(`"forced":true`))
+		Expect(string(auditRaw)).NotTo(ContainSubstring(createTok))
+		Expect(string(auditRaw)).NotTo(ContainSubstring(parkTok))
+		Expect(string(auditRaw)).NotTo(ContainSubstring(purgeTok))
 	})
 })

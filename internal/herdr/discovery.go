@@ -27,14 +27,15 @@ const (
 
 // SessionProbeResult describes the outcome of a non-starting AF_UNIX JSON-RPC 2.0 probe against a herdr-core socket.
 type SessionProbeResult struct {
-	Reachable  bool
-	CoreID     string
-	PID        int
-	Version    string
-	LivePanes  int
-	TotalPanes int
-	SocketPath string
-	Error      string
+	Reachable         bool
+	DefinitelyStopped bool
+	CoreID            string
+	PID               int
+	Version           string
+	LivePanes         int
+	TotalPanes        int
+	SocketPath        string
+	Error             string
 }
 
 // DiscoveredSession describes a herdr-core session discovered read-only under the local state directory.
@@ -109,6 +110,7 @@ func ProbeSessionSocket(ctx context.Context, sockPath string) SessionProbeResult
 	dirPath := filepath.Dir(sockPath)
 	dirSt, dirErr := os.Lstat(dirPath)
 	if dirErr != nil {
+		res.DefinitelyStopped = errors.Is(dirErr, os.ErrNotExist)
 		res.Error = dirErr.Error()
 		return res
 	}
@@ -128,6 +130,7 @@ func ProbeSessionSocket(ctx context.Context, sockPath string) SessionProbeResult
 
 	st, err := os.Lstat(sockPath)
 	if err != nil {
+		res.DefinitelyStopped = errors.Is(err, os.ErrNotExist)
 		res.Error = err.Error()
 		return res
 	}
@@ -173,6 +176,7 @@ func ProbeSessionSocket(ctx context.Context, sockPath string) SessionProbeResult
 	dialer.Timeout = timeout
 	conn, err := dialer.DialContext(probeCtx, "unix", sockPath)
 	if err != nil {
+		res.DefinitelyStopped = errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, os.ErrNotExist)
 		res.Error = err.Error()
 		return res
 	}

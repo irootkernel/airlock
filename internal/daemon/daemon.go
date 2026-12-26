@@ -451,7 +451,7 @@ func minimalDescribeHandler(toolVersion, instanceID string) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(
 			w,
-			`{"schema":"aquarium.describe/v1","tool":"airlock","tool_version":"v%s","instance_id":%q,"peer_check":"uid","api":[{"base":"/api/v1","contract":"json-schema-2020-12","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","envelope":"airlock.envelope/v1"}],"manifest":"/aquarium/v1/operations","events":[{"mode":"ndjson","scope":"resource","operation":"pane.watch"}],"required_headers":[],"capabilities":["terminal-bridge","herdr-dual-runtime","osc-7501","context-refs"],"content_origins":[]}`+"\n",
+			`{"schema":"aquarium.describe/v1","tool":"airlock","tool_version":"v%s","instance_id":%q,"peer_check":"uid","api":[{"base":"/api/v1","contract":"json-schema-2020-12","digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","envelope":"airlock.envelope/v1"}],"manifest":"/aquarium/v1/operations","events":[{"mode":"ndjson","scope":"resource","operation":"pane.watch"}],"required_headers":[],"capabilities":["terminal-bridge","herdr-core-sessions","osc-7501","context-refs"],"content_origins":[]}`+"\n",
 			toolVersion,
 			instanceID,
 		)

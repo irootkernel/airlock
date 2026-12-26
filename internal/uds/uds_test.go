@@ -262,6 +262,8 @@ var _ = Describe("Gul Rev 1.7.0 I1/I2/I3 UDS protocol handlers (in-memory)", fun
 		Expect(desc["tool_version"]).To(Equal("v0.1.0"))
 		Expect(desc["peer_check"]).To(Equal("uid"))
 		Expect(desc["manifest"]).To(Equal("/aquarium/v1/operations"))
+		Expect(desc["capabilities"]).To(ContainElement("herdr-core-sessions"))
+		Expect(desc["capabilities"]).NotTo(ContainElement("herdr-dual-runtime"))
 
 		recOps := httptest.NewRecorder()
 		reqOps := httptest.NewRequest(http.MethodGet, "http://localhost/aquarium/v1/operations", nil)
@@ -282,24 +284,34 @@ var _ = Describe("Gul Rev 1.7.0 I1/I2/I3 UDS protocol handlers (in-memory)", fun
 		}
 		Expect(json.Unmarshal(recOps.Body.Bytes(), &ops)).To(Succeed())
 		Expect(ops.Schema).To(Equal("aquarium.operation-manifest/v1"))
-		Expect(ops.Operations).To(HaveLen(11))
+		Expect(ops.Operations).To(HaveLen(13))
+		Expect(ops.Errors).To(HaveLen(16))
 
 		allowedClasses := map[string]bool{
 			"read": true, "read_with_effect": true, "action": true,
 			"destructive": true, "admin_config": true, "local_only": true,
 		}
+		opClasses := make(map[string]string, len(ops.Operations))
 		for _, op := range ops.Operations {
 			Expect(allowedClasses[op.Class]).To(BeTrue(), "unexpected operation class %q on %s", op.Class, op.ID)
 			Expect(op.Remote).To(BeFalse())
+			opClasses[op.ID] = op.Class
 		}
+		Expect(opClasses["session.create"]).To(Equal("action"))
+		Expect(opClasses["session.delete"]).To(Equal("destructive"))
 
 		allowedActionClasses := map[string]bool{
 			"empty": true, "retry": true, "refresh": true, "reconcile": true,
 			"fix_request": true, "denied": true, "unavailable": true,
 			"target_missing": true, "target_incompatible": true, "incompatible": true, "operator_repair": true,
 		}
+		errCodes := make(map[string]bool, len(ops.Errors))
 		for _, e := range ops.Errors {
 			Expect(allowedActionClasses[e.ActionClass]).To(BeTrue(), "unexpected action_class %q on %s", e.ActionClass, e.Code)
+			errCodes[e.Code] = true
+		}
+		for _, wantCode := range []string{"DEFAULT_SESSION_PROTECTED", "SESSION_ALREADY_RUNNING", "SESSION_NOT_EMPTY", "SESSION_STOPPED", "AUDIT_WRITE_FAILED"} {
+			Expect(errCodes[wantCode]).To(BeTrue(), "missing error code %q", wantCode)
 		}
 	})
 

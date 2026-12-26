@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -98,9 +99,27 @@ type Bridge struct {
 	GitResolver GitRefResolver
 	Realpath    RealpathFunc
 	Now         func() time.Time
+	Getenv      func(string) string
 
-	mu        sync.Mutex
-	oscStates map[paneStatusKey]OSC7501Status
+	mu           sync.Mutex
+	oscStates    map[paneStatusKey]OSC7501Status
+	sessionMu    sync.Mutex
+	sessionLocks map[string]*sync.Mutex
+}
+
+func (b *Bridge) lockSession(name string) func() {
+	b.sessionMu.Lock()
+	if b.sessionLocks == nil {
+		b.sessionLocks = make(map[string]*sync.Mutex)
+	}
+	l, ok := b.sessionLocks[name]
+	if !ok {
+		l = &sync.Mutex{}
+		b.sessionLocks[name] = l
+	}
+	b.sessionMu.Unlock()
+	l.Lock()
+	return l.Unlock
 }
 
 // NewBridge constructs a herdr-core Bridge with sensible defaults.
@@ -129,6 +148,252 @@ func NewBridge(client Client, gitResolver GitRefResolver, realpath RealpathFunc,
 // RuntimeName returns RuntimeCore ("herdr-core").
 func (b *Bridge) RuntimeName() string {
 	return RuntimeCore
+}
+
+func (b *Bridge) getenvFunc() func(string) string {
+	if b.Getenv != nil {
+		return b.Getenv
+	}
+	if ec, ok := b.Client.(*ExecClient); ok && ec.Getenv != nil {
+		return ec.Getenv
+	}
+	return os.Getenv
+}
+
+func verifySafeSessionDir(sessionDir string) (bool, error) {
+	st, err := os.Lstat(sessionDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("%w: stat session directory: %v", ErrInvalidTarget, err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return false, fmt.Errorf("%w: session directory %q is not a regular directory", ErrInvalidTarget, sessionDir)
+	}
+	statT, ok := st.Sys().(*syscall.Stat_t)
+	if !ok || statT.Uid != uint32(os.Geteuid()) {
+		return false, fmt.Errorf("%w: session directory %q owner UID mismatch", ErrInvalidTarget, sessionDir)
+	}
+	return true, nil
+}
+
+// CreateSession verifies the target session is stopped and safe, consumes the caller's one-time nonce,
+// starts the daemon via SessionLifecycleClient, and waits for AF_UNIX readiness.
+func (b *Bridge) CreateSession(ctx context.Context, params CreateSessionParams) (SessionSummary, error) {
+	if !IsValidSessionName(params.SessionName) {
+		return SessionSummary{}, fmt.Errorf("%w: %q", ErrInvalidSessionID, params.SessionName)
+	}
+	stateDir, err := ResolveHerdrCoreStateDir(b.getenvFunc())
+	if err != nil {
+		return SessionSummary{}, fmt.Errorf("%w: %v", ErrInvalidTarget, err)
+	}
+	sockPath, err := SessionSocketPath(stateDir, params.SessionName)
+	if err != nil {
+		return SessionSummary{}, err
+	}
+
+	unlock := b.lockSession(params.SessionName)
+	defer unlock()
+
+	if probe := ProbeSessionSocket(ctx, sockPath); probe.Reachable {
+		return SessionSummary{}, ErrSessionAlreadyRunning
+	} else if !probe.DefinitelyStopped {
+		return SessionSummary{}, ErrUnavailable
+	}
+	if discovered, dErr := b.Client.DiscoverSessions(ctx); dErr == nil {
+		for _, s := range discovered {
+			if s.SessionName == params.SessionName && s.State == "running" {
+				return SessionSummary{}, ErrSessionAlreadyRunning
+			}
+		}
+	}
+
+	sessionDir := filepath.Join(filepath.Clean(stateDir), params.SessionName)
+	if _, err := verifySafeSessionDir(sessionDir); err != nil {
+		return SessionSummary{}, err
+	}
+
+	lc, ok := b.Client.(SessionLifecycleClient)
+	if !ok {
+		return SessionSummary{}, ErrTargetIncompatible
+	}
+	if params.BeforeMutate != nil {
+		if err := params.BeforeMutate(); err != nil {
+			return SessionSummary{}, err
+		}
+	}
+	if err := lc.StartSession(ctx, params.SessionName); err != nil {
+		return SessionSummary{}, err
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if probe := ProbeSessionSocket(ctx, sockPath); probe.Reachable {
+			return SessionSummary{
+				SessionID:   FormatSessionID(RuntimeCore, params.SessionName),
+				SessionName: params.SessionName,
+				Runtime:     RuntimeCore,
+				State:       "running",
+				IsDefault:   params.SessionName == "default",
+				Deletable:   params.SessionName != "default",
+				Version:     probe.Version,
+				PID:         probe.PID,
+				LivePanes:   probe.LivePanes,
+				TotalPanes:  probe.TotalPanes,
+				SocketPath:  sockPath,
+			}, nil
+		}
+		if !time.Now().Before(deadline) {
+			return SessionSummary{}, ErrUnavailable
+		}
+		select {
+		case <-ctx.Done():
+			return SessionSummary{}, ErrUnavailable
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
+// DeleteSession unconditionally protects "default", checks live pane safety unless Force is true,
+// consumes the caller's one-time nonce, stops running sessions, and removes the directory when Mode == "purge".
+func (b *Bridge) DeleteSession(ctx context.Context, params DeleteSessionParams) (DeleteSessionResult, error) {
+	if isDefaultSessionInput(params.SessionName) {
+		return DeleteSessionResult{}, ErrDefaultSessionProtected
+	}
+	if !IsValidSessionName(params.SessionName) {
+		return DeleteSessionResult{}, fmt.Errorf("%w: %q", ErrInvalidSessionID, params.SessionName)
+	}
+	if params.Mode != "park" && params.Mode != "purge" {
+		return DeleteSessionResult{}, fmt.Errorf("%w: unsupported session.delete mode %q", ErrInvalidTarget, params.Mode)
+	}
+
+	stateDir, err := ResolveHerdrCoreStateDir(b.getenvFunc())
+	if err != nil {
+		return DeleteSessionResult{}, fmt.Errorf("%w: %v", ErrInvalidTarget, err)
+	}
+	sockPath, err := SessionSocketPath(stateDir, params.SessionName)
+	if err != nil {
+		return DeleteSessionResult{}, err
+	}
+
+	cleanStateDir := filepath.Clean(stateDir)
+	sessionDir := filepath.Join(cleanStateDir, params.SessionName)
+
+	unlock := b.lockSession(params.SessionName)
+	defer unlock()
+
+	dirExists, err := verifySafeSessionDir(sessionDir)
+	if err != nil {
+		return DeleteSessionResult{}, err
+	}
+
+	running := false
+	livePanes := 0
+	daemonPID := 0
+	foundInDiscovery := false
+	probe := ProbeSessionSocket(ctx, sockPath)
+	if probe.Reachable {
+		running = true
+		livePanes = probe.LivePanes
+		daemonPID = probe.PID
+	}
+	if discovered, dErr := b.Client.DiscoverSessions(ctx); dErr == nil {
+		for _, s := range discovered {
+			if s.SessionName == params.SessionName {
+				foundInDiscovery = true
+				if s.State == "running" {
+					running = true
+					if s.LivePanes > livePanes {
+						livePanes = s.LivePanes
+					}
+					if daemonPID == 0 && s.PID > 0 {
+						daemonPID = s.PID
+					}
+				}
+				break
+			}
+		}
+	}
+	if !running && !probe.DefinitelyStopped {
+		return DeleteSessionResult{}, ErrUnavailable
+	}
+	if !running && !dirExists && !foundInDiscovery {
+		return DeleteSessionResult{}, ErrSessionNotFound
+	}
+
+	canonicalID := FormatSessionID(RuntimeCore, params.SessionName)
+	if running && livePanes > 0 && !params.Force {
+		return DeleteSessionResult{}, &SessionNotEmptyError{
+			SessionID: canonicalID,
+			LivePanes: livePanes,
+		}
+	}
+
+	var lc SessionLifecycleClient
+	if running {
+		var ok bool
+		lc, ok = b.Client.(SessionLifecycleClient)
+		if !ok {
+			return DeleteSessionResult{}, ErrTargetIncompatible
+		}
+	}
+
+	if params.BeforeMutate != nil {
+		if err := params.BeforeMutate(); err != nil {
+			return DeleteSessionResult{}, err
+		}
+	}
+
+	if running {
+		if err := lc.StopSession(ctx, params.SessionName); err != nil {
+			return DeleteSessionResult{}, err
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			stopProbe := ProbeSessionSocket(ctx, sockPath)
+			pidExited := true
+			if daemonPID > 0 && daemonPID != os.Getpid() {
+				if kErr := syscall.Kill(daemonPID, 0); kErr == nil || !errors.Is(kErr, syscall.ESRCH) {
+					pidExited = false
+				}
+			}
+			if stopProbe.DefinitelyStopped && pidExited {
+				break
+			}
+			if !time.Now().Before(deadline) {
+				return DeleteSessionResult{}, ErrUnavailable
+			}
+			select {
+			case <-ctx.Done():
+				return DeleteSessionResult{}, ErrUnavailable
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+	}
+
+	if params.Mode == "purge" {
+		target := filepath.Join(cleanStateDir, params.SessionName)
+		if filepath.Dir(target) != cleanStateDir || filepath.Base(target) != params.SessionName || params.SessionName == "default" {
+			return DeleteSessionResult{}, fmt.Errorf("%w: unsafe purge target %q", ErrInvalidTarget, target)
+		}
+		exists, vErr := verifySafeSessionDir(target)
+		if vErr != nil {
+			return DeleteSessionResult{}, vErr
+		}
+		if exists {
+			if rmErr := os.RemoveAll(target); rmErr != nil {
+				return DeleteSessionResult{}, fmt.Errorf("remove session directory %s: %w", target, rmErr)
+			}
+		}
+	}
+
+	return DeleteSessionResult{
+		SessionID: canonicalID,
+		Mode:      params.Mode,
+		Forced:    params.Force,
+		Deleted:   true,
+	}, nil
 }
 
 func (b *Bridge) canonicalOrCleanPath(p string) string {
@@ -447,6 +712,25 @@ func (b *Bridge) CreatePane(ctx context.Context, params CreatePaneParams) (PaneS
 	sessName, sessionID, normErr := NormalizeSessionID(params.SessionID)
 	if normErr != nil {
 		return PaneSummary{}, normErr
+	}
+	unlock := b.lockSession(sessName)
+	defer unlock()
+	discovered, discErr := b.Client.DiscoverSessions(ctx)
+	if discErr != nil {
+		return PaneSummary{}, discErr
+	}
+	foundSession := false
+	for _, s := range discovered {
+		if s.SessionName == sessName {
+			foundSession = true
+			if s.State == "stopped" {
+				return PaneSummary{}, ErrSessionStopped
+			}
+			break
+		}
+	}
+	if !foundSession {
+		return PaneSummary{}, ErrSessionNotFound
 	}
 	core, err := b.Client.ServerStatus(ctx, sessName)
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,8 @@ type TakeoverController interface {
 	HandleInput(ctx context.Context, pane herdr.PaneSummary, headers RequestHeaders, body []byte, remoteEnabled bool, sendFn func([]byte) error) (any, *APIError)
 	HandleResize(ctx context.Context, pane herdr.PaneSummary, headers RequestHeaders, body []byte, remoteEnabled bool, resizeFn func(cols, rows int) error) (any, *APIError)
 	HandleCreate(ctx context.Context, headers RequestHeaders, body []byte, remoteEnabled bool, createFn func(herdr.CreatePaneParams) (herdr.PaneSummary, error)) (any, *APIError)
+	HandleSessionCreate(ctx context.Context, headers RequestHeaders, body []byte, remoteEnabled bool, createFn func(herdr.CreateSessionParams) (herdr.SessionSummary, error)) (any, *APIError)
+	HandleSessionDelete(ctx context.Context, rawSessionID string, headers RequestHeaders, body []byte, remoteEnabled bool, deleteFn func(herdr.DeleteSessionParams) (herdr.DeleteSessionResult, error)) (any, *APIError)
 	FlushIncompatible(ctx context.Context, cfg config.Config, isPaneAllowed func(paneID string) bool)
 	Close() error
 }
@@ -161,7 +164,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleOperations(w, r)
 		return
 	case path == "/api/v1/sessions":
+		if r.Method == http.MethodPost {
+			s.handleSessionCreate(w, r)
+			return
+		}
 		s.handleSessionsList(w, r)
+		return
+	case strings.HasPrefix(path, "/api/v1/sessions/"):
+		s.handleSessionSubroute(w, r, strings.TrimPrefix(path, "/api/v1/sessions/"))
 		return
 	case path == "/api/v1/workspaces":
 		s.handleWorkspacesList(w, r)
@@ -213,6 +223,92 @@ func (s *Server) handleSessionsList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeEnvelopeData(w, r.Method, map[string]any{"sessions": sessions}, hdr.RequestID)
+}
+
+func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
+	cfg := s.currentConfig()
+	hdr, apiErr := ParseAquariumHeaders(r, cfg.RemoteTerminalEnabled, true)
+	if apiErr != nil {
+		writeEnvelopeAPIError(w, apiErr, hdr.RequestID)
+		return
+	}
+	if s.takeover == nil {
+		writeEnvelopeAPIError(w, &APIError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       "STEPUP_REQUIRED",
+			Message:    "step-up verifier is not configured",
+			Retryable:  false,
+		}, hdr.RequestID)
+		return
+	}
+
+	body, readErr := readBoundedJSONBody(r.Body, 16*1024)
+	if readErr != nil {
+		writeEnvelopeAPIError(w, invalidReq(readErr.Error()), hdr.RequestID)
+		return
+	}
+
+	data, createAPIErr := s.takeover.HandleSessionCreate(r.Context(), hdr, body, cfg.RemoteTerminalEnabled, func(params herdr.CreateSessionParams) (herdr.SessionSummary, error) {
+		return s.router.CreateSession(r.Context(), params)
+	})
+	if createAPIErr != nil {
+		writeEnvelopeAPIError(w, createAPIErr, hdr.RequestID)
+		return
+	}
+	writeEnvelopeData(w, r.Method, data, hdr.RequestID)
+}
+
+func (s *Server) handleSessionSubroute(w http.ResponseWriter, r *http.Request, tail string) {
+	rawID, uErr := url.PathUnescape(tail)
+	// Unconditional first-line default session protection BEFORE header policy checks, body read, token check, socket probe, or filesystem access.
+	if r.Method == http.MethodDelete && uErr == nil && security.IsDefaultSessionIdentifier(rawID) {
+		reqID := tide.NewRequestID()
+		if supplied := r.Header.Get("Aquarium-Request-Id"); supplied != "" && len(supplied) >= 16 && len(supplied) <= 64 {
+			reqID = supplied
+		}
+		writeEnvelopeAPIError(w, mapSecurityError(security.ErrDefaultSessionProtected), reqID)
+		return
+	}
+
+	cfg := s.currentConfig()
+	hdr, apiErr := ParseAquariumHeaders(r, cfg.RemoteTerminalEnabled, true)
+	if apiErr != nil {
+		writeEnvelopeAPIError(w, apiErr, hdr.RequestID)
+		return
+	}
+
+	if uErr != nil || rawID == "" || strings.ContainsRune(rawID, '/') {
+		writeEnvelopeAPIError(w, invalidReq("invalid session_id"), hdr.RequestID)
+		return
+	}
+	if r.Method != http.MethodDelete {
+		writeEnvelopeAPIError(w, invalidReq("session.delete requires DELETE"), hdr.RequestID)
+		return
+	}
+	if s.takeover == nil {
+		writeEnvelopeAPIError(w, &APIError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       "STEPUP_REQUIRED",
+			Message:    "step-up verifier is not configured",
+			Retryable:  false,
+		}, hdr.RequestID)
+		return
+	}
+
+	body, readErr := readBoundedJSONBody(r.Body, 16*1024)
+	if readErr != nil {
+		writeEnvelopeAPIError(w, invalidReq(readErr.Error()), hdr.RequestID)
+		return
+	}
+
+	data, delAPIErr := s.takeover.HandleSessionDelete(r.Context(), rawID, hdr, body, cfg.RemoteTerminalEnabled, func(params herdr.DeleteSessionParams) (herdr.DeleteSessionResult, error) {
+		return s.router.DeleteSession(r.Context(), params)
+	})
+	if delAPIErr != nil {
+		writeEnvelopeAPIError(w, delAPIErr, hdr.RequestID)
+		return
+	}
+	writeEnvelopeData(w, r.Method, data, hdr.RequestID)
 }
 
 func (s *Server) handleWorkspacesList(w http.ResponseWriter, r *http.Request) {
@@ -576,9 +672,48 @@ func readBoundedJSONBody(body io.ReadCloser, maxBytes int64) ([]byte, error) {
 }
 
 func mapHerdrError(err error) *APIError {
+	var notEmpty *herdr.SessionNotEmptyError
 	switch {
-	case errors.Is(err, security.ErrStepupRequired), errors.Is(err, security.ErrStepupExpired), errors.Is(err, security.ErrRemoteTerminalDisabled):
+	case errors.Is(err, security.ErrStepupRequired),
+		errors.Is(err, security.ErrStepupExpired),
+		errors.Is(err, security.ErrRemoteTerminalDisabled),
+		errors.Is(err, security.ErrDefaultSessionProtected):
 		return mapSecurityError(err)
+	case errors.Is(err, herdr.ErrDefaultSessionProtected):
+		return &APIError{
+			HTTPStatus: http.StatusForbidden,
+			Code:       "DEFAULT_SESSION_PROTECTED",
+			Message:    "default herdr-core session cannot be deleted",
+			Retryable:  false,
+		}
+	case errors.Is(err, herdr.ErrSessionAlreadyRunning):
+		return &APIError{
+			HTTPStatus: http.StatusConflict,
+			Code:       "SESSION_ALREADY_RUNNING",
+			Message:    "herdr-core session is already running",
+			Retryable:  false,
+		}
+	case errors.As(err, &notEmpty):
+		return &APIError{
+			HTTPStatus: http.StatusConflict,
+			Code:       "SESSION_NOT_EMPTY",
+			Message:    notEmpty.Error(),
+			Retryable:  false,
+		}
+	case errors.Is(err, herdr.ErrSessionNotEmpty):
+		return &APIError{
+			HTTPStatus: http.StatusConflict,
+			Code:       "SESSION_NOT_EMPTY",
+			Message:    err.Error(),
+			Retryable:  false,
+		}
+	case errors.Is(err, herdr.ErrSessionStopped):
+		return &APIError{
+			HTTPStatus: http.StatusConflict,
+			Code:       "SESSION_STOPPED",
+			Message:    "herdr-core session is stopped",
+			Retryable:  false,
+		}
 	case errors.Is(err, herdr.ErrUnavailable):
 		return &APIError{
 			HTTPStatus: http.StatusServiceUnavailable,
@@ -607,7 +742,10 @@ func mapHerdrError(err error) *APIError {
 			Message:    "operation is incompatible with target runtime or pane",
 			Retryable:  false,
 		}
-	case errors.Is(err, herdr.ErrInvalidTarget), errors.Is(err, herdr.ErrInvalidSessionID), errors.Is(err, herdr.ErrInvalidWorkspaceID):
+	case errors.Is(err, herdr.ErrInvalidTarget),
+		errors.Is(err, herdr.ErrInvalidSessionID),
+		errors.Is(err, herdr.ErrInvalidWorkspaceID),
+		errors.Is(err, config.ErrSocketPathTooLong):
 		return &APIError{
 			HTTPStatus: http.StatusBadRequest,
 			Code:       "INVALID_REQUEST",
