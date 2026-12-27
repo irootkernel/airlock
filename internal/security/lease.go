@@ -522,7 +522,7 @@ func (m *LeaseManager) Release(paneID, leaseID, headerPrincipalRef string) (bool
 	return true, nil
 }
 
-// FlushIncompatible revokes active leases that violate newly reloaded remote_terminal_enabled or workspace_roots policies.
+// FlushIncompatible revokes active leases that violate newly reloaded remote_terminal_enabled or an optional isPaneAllowed predicate.
 func (m *LeaseManager) FlushIncompatible(remoteEnabled bool, isPaneAllowed func(paneID string) bool) {
 	now := m.clock.Now()
 	m.mu.Lock()

@@ -984,4 +984,75 @@ esac
 		Expect(terms[0].Status.State).To(Equal("blocked"))
 		Expect(terms[0].EffectiveCwd()).To(Equal("/tmp/fg"))
 	})
+
+	It("fails closed in ExecClient.ServerStatus without calling AIRLOCK_HC_BIN on unsafe or overlong session paths", func() {
+		tmpDir, err := os.MkdirTemp("/tmp", "al-fc1-*")
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() { _ = os.RemoveAll(tmpDir) })
+
+		markerFile := filepath.Join(tmpDir, "hc-called")
+		script := filepath.Join(tmpDir, "hc-mock")
+		scriptBody := "#!/bin/sh\necho called >> \"" + markerFile + "\"\nprintf '{\"core\":{\"id\":\"core_bypass\",\"name\":\"mac\"},\"pid\":9999,\"version\":\"0.1.23\"}\\n'\n"
+		Expect(os.WriteFile(script, []byte(scriptBody), 0o700)).To(Succeed())
+
+		xdgBase := filepath.Join(tmpDir, "x")
+		stateDir := filepath.Join(xdgBase, "herdr-core")
+		Expect(os.MkdirAll(stateDir, 0o700)).To(Succeed())
+
+		// Symlinked session directory pointing to a live running mock socket.
+		realTargetDir := filepath.Join(tmpDir, "real")
+		stopTarget := startMockHCSocket(filepath.Join(realTargetDir, "badlink.sock"), "core_sym", 7777, "0.1.23", 1, 0)
+		DeferCleanup(stopTarget)
+		Expect(os.Symlink(realTargetDir, filepath.Join(stateDir, "badlink"))).To(Succeed())
+
+		// Non-directory session path.
+		Expect(os.WriteFile(filepath.Join(stateDir, "notdir"), []byte("x"), 0o600)).To(Succeed())
+
+		// Symlinked socket path inside a valid session directory.
+		symSockDir := filepath.Join(stateDir, "symsock")
+		Expect(os.MkdirAll(symSockDir, 0o700)).To(Succeed())
+		realSock := filepath.Join(realTargetDir, "symsock.sock")
+		stopSymSock := startMockHCSocket(realSock, "core_ss", 7778, "0.1.23", 1, 0)
+		DeferCleanup(stopSymSock)
+		Expect(os.Symlink(realSock, filepath.Join(symSockDir, "symsock.sock"))).To(Succeed())
+
+		// Non-socket regular file at socket path.
+		nonSockDir := filepath.Join(stateDir, "notsock")
+		Expect(os.MkdirAll(nonSockDir, 0o700)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(nonSockDir, "notsock.sock"), []byte("not a socket"), 0o600)).To(Succeed())
+
+		ec := herdr.NewExecClient(func(k string) string {
+			switch k {
+			case "AIRLOCK_HC_BIN":
+				return script
+			case "XDG_STATE_HOME":
+				return xdgBase
+			default:
+				return ""
+			}
+		}, func() []string { return nil })
+
+		for _, sess := range []string{"badlink", "notdir", "symsock", "notsock"} {
+			_, sErr := ec.ServerStatus(context.Background(), sess)
+			Expect(sErr).To(MatchError(herdr.ErrUnavailable), sess)
+		}
+
+		// Overlong socket path rejected by SessionSocketPath budget check.
+		overlongXDG := filepath.Join(tmpDir, strings.Repeat("d", 100))
+		ecLong := herdr.NewExecClient(func(k string) string {
+			switch k {
+			case "AIRLOCK_HC_BIN":
+				return script
+			case "XDG_STATE_HOME":
+				return overlongXDG
+			default:
+				return ""
+			}
+		}, func() []string { return nil })
+		_, sErr := ecLong.ServerStatus(context.Background(), "longsess")
+		Expect(sErr).To(MatchError(herdr.ErrUnavailable))
+
+		_, statErr := os.Stat(markerFile)
+		Expect(os.IsNotExist(statErr)).To(BeTrue(), "AIRLOCK_HC_BIN must not be invoked on safety rejections")
+	})
 })

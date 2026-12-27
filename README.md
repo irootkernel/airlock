@@ -36,7 +36,7 @@ airlock clean (--older-than <Nd> | --all) [--dry-run] [--json]
 
 ## Development Quickstart
 
-Prerequisites: Go `1.27.1+`, Git `2.39+`, and Python `3.11+` with `pytest` and `ruff` for black-box E2E and link checks (pinned in [`mise.toml`](mise.toml)).
+Prerequisites: Go `1.27.5+`, Git `2.39+`, and Python `3.11+` with `pytest` and `ruff` for black-box E2E and link checks (pinned in [`mise.toml`](mise.toml)).
 
 ```bash
 make test-prepare   # Read-only formatting, vet, and Markdown link/#anchor checks

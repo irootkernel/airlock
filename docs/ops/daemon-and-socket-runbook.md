@@ -43,8 +43,8 @@ printf "%s" "$airlock_home/run/airlock.sock" | wc -c
 
 ### Case B — Stale Socket After Crash
 
-1. Preview stale runtime cleanup without mutating files: `airlock clean --dry-run`.
-2. Confirm zero live `airlock daemon run` process owns the lock, then execute `airlock clean` followed by `airlock daemon start`.
+1. Preview stale runtime cleanup without mutating files: `airlock clean --all --dry-run`.
+2. Confirm zero live `airlock daemon run` process owns the lock, then execute `airlock clean --all` followed by `airlock daemon start`.
 
 ### Case C — Emergency Step-Up Lease Revocation (`stepup.key` Rotation)
 

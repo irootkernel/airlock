@@ -9,8 +9,8 @@ Aquarium workflows (`$aquarium:epic-squad`, `$aquarium:initiative-commander`, `$
 
 ## Decision
 
-1. Implement `airlock` in Go (`1.27.1+`, aligning natively with `gul`, `haepari`, and `haeryong` UDS/I1 implementations on macOS `darwin/arm64`) as a standalone Mac-local UDS daemon (`~/.root-kernel/airlock/run/airlock.sock`, `mode 0600`, `peer_check: "uid"`).
-2. Delegate actual PTY multiplexing and process persistence entirely to `herdr` / `hc`, bridging only registered workspace panes and agent-allocated panes (`OSC 7501` + `I5` `context_refs`).
+1. Implement `airlock` in Go (`1.27.5+`, aligning natively with `gul`, `haepari`, and `haeryong` UDS/I1 implementations on macOS `darwin/arm64`) as a standalone Mac-local UDS daemon (`~/.root-kernel/airlock/run/airlock.sock`, `mode 0600`, `peer_check: "uid"`).
+2. Delegate actual PTY multiplexing and process persistence entirely to `herdr` / `hc`, bridging only registered workspace panes and agent-allocated panes (`OSC 7501` + `I5` `context_refs`) *(historical note: the `registered-workspace` scope gate was later removed in `EPIC-005` with no `workspace_roots` gate; see [`ADR-0003`](0003-single-runtime-herdr-core-multi-session-lifecycle.md))*.
 3. Keep `airlock` 100% free of TCP listeners and web UIs; dock with `Gul` post-`INIT-08` once Gul ratifies its `I3 v1.7` bidirectional stream ADR (`E35+`).
 
 ## Rejected Alternatives

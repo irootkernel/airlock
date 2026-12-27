@@ -9,7 +9,7 @@ Terminal input injection (`pane.input`) is a high-privilege capability equivalen
 
 ## Decision
 
-1. **Daemon-side `0600` HMAC step-up verification & exclusive lock:** `airlock` generates `<AIRLOCK_HOME>/run/stepup.key` (`0600`) and independently verifies short-lived HMAC-SHA256 step-up tokens (`pane_id` + `pane_generation` + `expires_at <= 300s`) on every `pane.input` / `pane.resize` session, enforces single-writer takeover locking with zero keystroke replay, defaults `pane.watch` to read-only, scopes visibility to registered/agent panes, and defaults `remote_terminal_enabled` to `false`.
+1. **Daemon-side `0600` HMAC step-up verification & exclusive lock:** `airlock` generates `<AIRLOCK_HOME>/run/stepup.key` (`0600`) and independently verifies short-lived HMAC-SHA256 step-up tokens (`pane_id` + `pane_generation` + `expires_at <= 300s`) on every `pane.input` / `pane.resize` session, enforces single-writer takeover locking with zero keystroke replay, defaults `pane.watch` to read-only, scopes visibility to registered/agent panes *(historical note: the `registered-workspace` scope gate was later removed in `EPIC-005` with no `workspace_roots` gate; see [`ADR-0003`](0003-single-runtime-herdr-core-multi-session-lifecycle.md))*, and defaults `remote_terminal_enabled` to `false`.
 2. **`TIDE-1B` installation vs. runtime separation:** `airlock doctor --contract --json` reports `status: "ready"` alongside `service_state: "stopped" | "running"` (`exit 0` when stopped) so Aquarium's `terminal-bridge` soft slot never blocks workspace setup when the daemon is idle.
 3. **Zero MCP (`surfaces.mcp.supported: false`):** Coding agents invoke `airlock` diagnostics/context exclusively via CLI (`$use-airlock`), keeping global MCP prompt overhead at `0` bytes.
 

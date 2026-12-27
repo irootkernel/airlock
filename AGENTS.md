@@ -56,7 +56,7 @@ Airlock repository guidance for AI coding agents (sole repository-managed root i
 
 ### Repository Index and Authorities
 
-- `cmd/airlock/` & `internal/`: Go `1.27.1+` CLI and Mac-local Unix domain socket (`I1`/`I3`) bridge daemon connecting Gul Cockpit to multi-session `herdr-core` (`hc`) runtimes (`0` MCP surface, `OSC 7501` & `I5` `context_refs` relay, independent of `tether`).
+- `cmd/airlock/` & `internal/`: Go `1.27.5+` CLI and Mac-local Unix domain socket (`I1`/`I3`) bridge daemon connecting Gul Cockpit to multi-session `herdr-core` (`hc`) runtimes (`0` MCP surface, `OSC 7501` & `I5` `context_refs` relay, independent of `tether`).
 - `skills/use-airlock/`: paired Agent Skill source tree (`$use-airlock`, LF-enforced, build-embedded `tide-tree-sha256/v1` digest).
 - `CHANGELOG.md`: cumulative release history and open version candidate.
 - Aquarium release notes: CHANGELOG.md

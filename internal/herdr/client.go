@@ -302,21 +302,28 @@ func (c *ExecClient) StopSession(ctx context.Context, sessionName string) error 
 }
 
 // ServerStatus probes the session's AF_UNIX socket in-process first; falls back to
-// 'hc server status --json' only when the socket is unreachable and AIRLOCK_HC_BIN is set.
+// 'hc server status --json' only when the socket is definitely stopped (absent/refused)
+// and AIRLOCK_HC_BIN is set. Safety rejections from SessionSocketPath or ProbeSessionSocket
+// fail closed immediately without invoking hc.
 func (c *ExecClient) ServerStatus(ctx context.Context, sessionName string) (CoreInfo, error) {
 	if !IsValidSessionName(sessionName) {
 		return CoreInfo{}, fmt.Errorf("%w: %q", ErrInvalidSessionID, sessionName)
 	}
 	if stateDir, err := ResolveHerdrCoreStateDir(c.Getenv); err == nil {
-		if sockPath, sErr := SessionSocketPath(stateDir, sessionName); sErr == nil {
-			probe := ProbeSessionSocket(ctx, sockPath)
-			if probe.Reachable {
-				return CoreInfo{
-					ID:      probe.CoreID,
-					PID:     probe.PID,
-					Version: probe.Version,
-				}, nil
-			}
+		sockPath, sErr := SessionSocketPath(stateDir, sessionName)
+		if sErr != nil {
+			return CoreInfo{}, ErrUnavailable
+		}
+		probe := ProbeSessionSocket(ctx, sockPath)
+		if probe.Reachable {
+			return CoreInfo{
+				ID:      probe.CoreID,
+				PID:     probe.PID,
+				Version: probe.Version,
+			}, nil
+		}
+		if !probe.DefinitelyStopped {
+			return CoreInfo{}, ErrUnavailable
 		}
 	}
 	if c.Getenv == nil || c.Getenv("AIRLOCK_HC_BIN") == "" {

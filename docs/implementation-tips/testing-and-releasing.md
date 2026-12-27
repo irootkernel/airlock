@@ -5,7 +5,7 @@
 1. **Pure In-Memory Unit Tests (`make test-unit`, `./internal/...`):**
    - Inject a narrow `Clock` seam into `internal/security` so 5-minute step-up HMAC TTL expiration, `5s` skew rejection, and `pane_generation` mismatch tests advance virtual time instantaneously without `time.Sleep` (`AQTEST-013`).
    - Assert the 4 official `tide-tree-sha256/v1` golden vectors, the 2 `Gul §9.1` `AQCB` contract digest vectors, and the 2 `Gul §7.3` `aq:git:{repo,worktree}` SHA-256 project-ref vectors directly in unit tests.
-   - Test `OSC 7501` escape parsing, registered-workspace pane allowlisting, and single-writer takeover locks over in-memory fake `herdr` ports (`AQTEST-004`).
+   - Test `OSC 7501` escape parsing, native `herdr-core` session/workspace pane bridging (no `workspace_roots` gate), and single-writer takeover locks over in-memory fake `herdr` ports (`AQTEST-004`).
 2. **Local UDS & Fake-`hc` Integration Tests (`make test-int`, `./tests/integration/...`):**
    - Allocate short `< 103`-byte UDS directories via `os.MkdirTemp("/tmp", "al-*")` (because macOS `TMPDIR` `/var/folders/...` paths can exceed `103` bytes when nested) and verify `0700` home, `0600` `airlock.sock`, `0600` `stepup.key`, and macOS `LOCAL_PEERCRED` UID checks.
    - Compile a parameterized fake `hc` (`herdr-core`) helper binary **once per suite** (injected via `AIRLOCK_HC_BIN`) and verify that revoking an expired `pane.input` lease or restarting `airlock` leaves the fake `hc` process alive (`AQTEST-005`).

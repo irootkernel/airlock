@@ -7,7 +7,7 @@
 ## Home Directory, Permissions, and Socket Path Budget
 
 - **User-global home (`<AIRLOCK_HOME>`):** Resolves `AIRLOCK_HOME` first (when non-empty), then `${ROOT_KERNEL_HOME:-~/.root-kernel}/airlock`.
-  - Created lazily with mode `0700` **only** by mutating commands (`airlock config init|reset`, `airlock daemon run|start|restart`). Read-only commands (`version`, `doctor`, `daemon status`, `config show`, `clean --dry-run`) NEVER create directories or files.
+  - Created lazily with mode `0700` **only** by mutating commands (`airlock config init|reset`, `airlock daemon run|start|restart`). Read-only commands (`version`, `doctor`, `daemon status`, `config show`, `clean (--all | --older-than <Nd>) --dry-run`) NEVER create directories or files.
   - Every path segment inside `<AIRLOCK_HOME>` (`run`, `logs`, `config.yaml`, `airlock.sock`, `stepup.key`) is checked via `lstat` and rejected if symlinked or group/world-accessible (`mode & 0o077 != 0`).
 - **UDS socket path:** `<AIRLOCK_HOME>/run/airlock.sock` (`mode 0600` inside `0700` `<AIRLOCK_HOME>/run`, ~`51` bytes on `/Users/<user>/.root-kernel/airlock/run/airlock.sock` — strictly `<= 103` UTF-8 bytes to fit macOS `sockaddr_un.sun_path` `104`-byte NUL-terminated buffer).
 - **Daemon lock & metadata:** `<AIRLOCK_HOME>/run/airlock.lock` (`0600`, `flock(LOCK_EX|LOCK_NB)` held by the active daemon writing `{"pid":<int>,"instance_id":"<uuid>","started_at":"<rfc3339>"}`), `<AIRLOCK_HOME>/instance_id` (`0600`, stable UUIDv4 persisted across daemon restarts for `aquarium.describe/v1`), and `<AIRLOCK_HOME>/run/stepup.key` (`0600`, `32` CSPRNG bytes).

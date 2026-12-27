@@ -1,6 +1,6 @@
 # Architecture
 
-Airlock is a thin, Mac-local Unix domain socket (`UDS`) bridge daemon and CLI (`airlock`, Go `1.27.1+`, `0` MCP) paired with `skills/use-airlock`. It sits between **Gul** (the single Aquarium Cockpit UI & external gateway) and multi-session **`herdr-core` (`hc 0.1.23+`)** (the host terminal multiplexer running AI coding agents and reviewers).
+Airlock is a thin, Mac-local Unix domain socket (`UDS`) bridge daemon and CLI (`airlock`, Go `1.27.5+`, `0` MCP) paired with `skills/use-airlock`. It sits between **Gul** (the single Aquarium Cockpit UI & external gateway) and multi-session **`herdr-core` (`hc 0.1.23+`)** (the host terminal multiplexer running AI coding agents and reviewers).
 
 ## Core Architectural Boundaries
 
@@ -33,11 +33,11 @@ Airlock is a thin, Mac-local Unix domain socket (`UDS`) bridge daemon and CLI (`
 | Package / Directory | Responsibility |
 | --- | --- |
 | [`cmd/airlock/`](../../cmd/airlock/) | Thin `main` composition root wiring CLI args, stdio streams, and `0`/`1`/`2` exit status into `internal/cli` |
-| [`internal/cli/`](../../internal/cli/) | `TIDE-CLI` parser and human/JSON formatters for `version`, `doctor`, `daemon`, `context`, and `clean` |
-| [`internal/config/`](../../internal/config/) | `AIRLOCK_HOME` / `ROOT_KERNEL_HOME` resolution, `< 103`-byte `sun_path` validation, and read-only `config.yaml` helper |
+| [`internal/cli/`](../../internal/cli/) | `TIDE-CLI` parser and human/JSON formatters for `version`, `doctor`, `config`, `daemon`, `context`, and `clean` |
+| [`internal/config/`](../../internal/config/) | `AIRLOCK_HOME` / `ROOT_KERNEL_HOME` resolution, `< 103`-byte `sun_path` validation, and `config.yaml` loader, initializer, and resetter |
 | [`internal/daemon/`](../../internal/daemon/) | Foreground/background daemon supervision, lockfile/PID hygiene, signal handling, and graceful stream drain |
 | [`internal/uds/`](../../internal/uds/) | `0600` UDS listener, macOS `LOCAL_PEERCRED` same-UID guard, and Gul `I1`/`I3` HTTP/stream handlers |
-| [`internal/security/`](../../internal/security/) | `0600` `stepup.key` management, HMAC-SHA256 lease verification (`pane_id` + `pane_generation` + TTL), single-writer takeover locks, and takeover audit log |
+| [`internal/security/`](../../internal/security/) | `0600` `stepup.key` management, HMAC-SHA256 lease verification (`pane_id` + `pane_generation` + TTL, plus `session.create`, `session.delete`, and `pane.create`), single-writer takeover locks, and takeover audit log |
 | [`internal/herdr/`](../../internal/herdr/) | Single-runtime multi-session `herdr-core` (`hc`) adapter, non-starting `AF_UNIX` JSON-RPC 2.0 session discovery, native workspace grouping, `[C]`/`c-` metadata, `OSC 7501` parser, and `I5` `context_refs` correlation |
 | [`internal/tide/`](../../internal/tide/) | `tide.contract/v1`, `tide.doctor/v1`, `tide.error/v1`, and build-embedded `tide-tree-sha256/v1` skill digest |
 | [`skills/use-airlock/`](../../skills/use-airlock/) | Distributed Agent Skill (`SKILL.md` + `references/`) bound by `tide-tree-sha256/v1` |

@@ -36,7 +36,7 @@ airlock clean (--older-than <Nd> | --all) [--dry-run] [--json]
 
 ## 로컬 개발 시작하기
 
-필수 런타임: Go `1.27.1+`, Git `2.39+`, 블랙박스 E2E 및 링크 검증용 Python `3.11+` (`pytest`, `ruff` — [`mise.toml`](mise.toml) 참조).
+필수 런타임: Go `1.27.5+`, Git `2.39+`, 블랙박스 E2E 및 링크 검증용 Python `3.11+` (`pytest`, `ruff` — [`mise.toml`](mise.toml) 참조).
 
 ```bash
 make test-prepare   # 읽기 전용 포맷·vet·Markdown 상대 링크/#앵커 무결성 검사
