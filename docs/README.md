@@ -32,10 +32,10 @@ The Go binary version constant (`internal/cli`) and paired skill digest own the 
 
 - Start with [Specifications](specs/README.md) for the [Aquarium TO-BE (`First Impact`) & `TIDE v1.0` wire reference](specs/tide-and-aquarium-tobe.md), [`TIDE-CLI` and daemon contracts](specs/cli-daemon-and-tide-contract.md), [Gul `I1`/`I3` UDS operations, `hc` adapter & `OSC 7501` relay](specs/uds-operations-and-osc7501.md), and [Step-up HMAC & exclusive takeover security](specs/stepup-and-takeover-security.md).
 - Read [Architecture](architecture/README.md) for the core boundaries connecting `Gul`, `airlock`, and `herdr` / `herdr-core` (`hc`).
-- Review [Architecture decision records](architecture-decision-records/README.md) (`ADR-0001`–`ADR-0002`) for why `airlock` runs as an external local UDS daemon rather than embedding PTY state inside `Gul` or exposing an MCP server.
+- Review [Architecture decision records](architecture-decision-records/README.md) (`ADR-0001`–`ADR-0003`) for why `airlock` runs as an external local UDS daemon rather than embedding PTY state inside `Gul`, exposing an MCP server, or retaining `herdr-tui`.
 - Follow [Implementation tips](implementation-tips/README.md) and [Testing and releasing](implementation-tips/testing-and-releasing.md) when modifying UDS handlers, `hc` adapters, or release artifacts.
 - Use [Operations](ops/README.md) for the [Local UDS daemon and socket recovery runbook](ops/daemon-and-socket-runbook.md) and the normative [Release policy](ops/release-policy.md).
-- Check the [Roadmap](roadmap/README.md) for delivery state, [TODO and work dossiers](todo/README.md) for the active `EPIC-008` execution dossier and post-`INIT-08` `Gul` docking candidates, and [Deferred feedback](deferred-feedback/README.md) for postponed minor items.
+- Check the [Roadmap](roadmap/README.md) for delivery state, [TODO and work dossiers](todo/README.md) for post-`M-11` / `INIT-08` `Gul` docking candidates (no execution dossier currently active), and [Deferred feedback](deferred-feedback/README.md) for postponed minor items.
 
 ## Directory Agent Guidance Coverage
 
