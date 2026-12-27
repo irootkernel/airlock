@@ -43,11 +43,11 @@ All transient UDS test roots use short paths (`< 103`-byte macOS `sun_path` limi
 
 ## Gaori Mapping
 
-Outer-layer Gaori wraps root `Makefile` targets via `.gaori/tester.yaml` (`version: 2`); `Makefile` recipes never invoke `gaori` directly. Aggregate timeouts satisfy `timeout_sec(full) >= prepare + unit + int + e2e` (`1500 >= 300 + 300 + 300 + 600`).
+Outer-layer Gaori wraps root `Makefile` targets via `.gaori/tester.yaml` (`version: 2`); `Makefile` recipes never invoke `gaori` directly. Aggregate timeouts satisfy `timeout_sec(base) >= prepare + unit + int + e2e` (`1500 >= 300 + 300 + 300 + 600`).
 
 | Gaori command ID | Handler | Output family | Parser | Timeout (s) |
 | --- | --- | --- | --- | --- |
-| `full` | `make test` | Mixed Make, Go, and Python stages | `generic` | `1500` |
+| `base` | `make test` | Mixed Make, Go, and Python stages | `generic` | `1500` |
 | `prepare` | `make test-prepare` | Static format, vet, and link checks | `generic` | `300` |
 | `unit` | `make test-unit` | Ginkgo v2 (`internal/...`) | `ginkgo` | `300` |
 | `int` | `make test-int` | Ginkgo v2 (`tests/integration/...`) | `ginkgo` | `300` |

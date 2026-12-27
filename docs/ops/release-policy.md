@@ -13,7 +13,7 @@ This document is the normative release policy for `irootkernel/airlock`, designa
 1. **Clean Git worktree & zero secret leakage:** Verify empty `git status --porcelain --untracked-files=all`, canonical `main` branch state, and zero tracked `.sock` or key artifacts.
 2. **Release notes & bilingual README alignment:** Reconcile [`CHANGELOG.md`](../../CHANGELOG.md) and confirm [`README.md`](../../README.md) and [`README.ko.md`](../../README.ko.md) match shipped behavior.
 3. **Full automated verification (`aquarium-test-contract/v2`):**
-   - Pass `make test` (`test-prepare` -> `test-unit` -> `test-int` -> `test-e2e`) via `$use-gaori` (`full`).
+   - Pass `make test` (`test-prepare` -> `test-unit` -> `test-int` -> `test-e2e`) via `$use-gaori` (`base`).
    - Pass `make test-deploy` via `$use-gaori` (`deploy`).
 4. **`TIDE v1.0` & Security Invariant Verification:**
    - Verify `airlock version` outputs 1-line `airlock v<version>`, `airlock version --json` outputs bare SemVer `{"name":"airlock","version":"<version>"}`, and neutral-`/tmp` `airlock version --contract --json` exits `0` under zero-access conditions with all 6 required `surfaces` and exact `skills/use-airlock` `tide-tree-sha256/v1` parity.
