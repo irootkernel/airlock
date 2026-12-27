@@ -2,7 +2,7 @@
 
 All notable release changes to **Airlock** (`airlock` CLI/UDS daemon and paired `$use-airlock` skill) are recorded in this file.
 
-## v0.1.0 - Unreleased
+## v0.1.0 - 2026-12-28
 
 ### Added
 
